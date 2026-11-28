@@ -12,6 +12,7 @@ import { AutomationManager } from '@gestor/sync/automations';
 import { runReconciliation } from '@gestor/sync/reconciliation';
 import { checkPublishDuplicates } from '@/lib/publish-duplicates';
 import { normalizeReplicationPolicies, syncReplicationBatchProgress } from '@/lib/replication-batch';
+import { getInternalAppUrl } from '@/lib/app-url';
 import logger from '@/lib/logger';
 import axios from 'axios';
 
@@ -319,8 +320,7 @@ results.errors.push(`Fatal: ${err.message}`);
         .lte('scheduled_at', new Date().toISOString());
 
       if ((remaining || 0) > 0) {
-        const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
-        const baseUrl = prodHost ? `https://${prodHost}` : 'http://localhost:3000';
+        const baseUrl = getInternalAppUrl();
         // `after(async () => await fetch(...))` DEBE devolver una Promise para que Next.js/Vercel
         // no cierre el lambda antes de que salga la peticion. Timeout corto de 3s para garantizar
         // que el siguiente lambda arranque sin pagar doble Active CPU esperando su respuesta.
