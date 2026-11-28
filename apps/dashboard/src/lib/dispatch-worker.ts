@@ -1,4 +1,5 @@
 import { supabaseAdmin } from './supabase';
+import { getInternalAppUrl } from './app-url';
 
 /**
  * Fire-and-forget dispatch al worker endpoint.
@@ -51,11 +52,8 @@ export async function dispatchWorker(): Promise<void> {
         // Ignorar
     }
 
-    // Construir URL base: preferir dominio estable de produccion para evitar Deployment Protection en VERCEL_URL
-    const host = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
-    const baseUrl = host
-        ? `https://${host}`
-        : 'http://localhost:3000';
+    // Construir URL base interna (VPS/Coolify, VERCEL_PROJECT_PRODUCTION_URL, VERCEL_URL o localhost/127.0.0.1)
+    const baseUrl = getInternalAppUrl();
 
     // Esperar el disparo (timeout corto de 2s) para garantizar que la peticion salga del lambda
     // antes de que Vercel congele el proceso al responder el webhook. Si /api/worker/process tarda mas de 2s,
