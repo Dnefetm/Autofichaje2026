@@ -5,8 +5,9 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
     // Seguridad: Vercel inyecta CRON_SECRET en el header de autorización cuando invoca el cron
+    const cronSecret = process.env.CRON_SECRET;
     const authHeader = request.headers.get('authorization');
-    const isCronRequest = authHeader === `Bearer ${process.env.CRON_SECRET}`;
+    const isCronRequest = Boolean(cronSecret) && authHeader === `Bearer ${cronSecret}`;
 
     // Permitimos llamadas sin token solo en entorno local de desarrollo para pruebas
     if (!isCronRequest && process.env.NODE_ENV !== 'development') {

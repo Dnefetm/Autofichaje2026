@@ -1,7 +1,20 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 
-// GET: Obtiene TODAS las configuraciones de MeLi
+function sanitizeMeliConfig(row: any) {
+    if (!row || typeof row !== 'object') return row;
+    const settings = row.settings && typeof row.settings === 'object' ? row.settings : {};
+    const { client_secret, ...safeSettings } = settings as Record<string, any>;
+    return {
+        ...row,
+        settings: {
+            ...safeSettings,
+            has_client_secret: Boolean(client_secret),
+        },
+    };
+}
+
+// GET: Obtiene TODAS las configuraciones de MeLi (sin exponer client_secret)
 export async function GET() {
     try {
         const { data, error } = await supabaseAdmin
@@ -14,7 +27,7 @@ export async function GET() {
             throw error;
         }
 
-        return NextResponse.json(data || []);
+        return NextResponse.json((data || []).map(sanitizeMeliConfig));
     } catch (error: any) {
         console.error('Error fetching MeLi settings:', error);
         return NextResponse.json({ error: error.message }, { status: 500 });
@@ -30,15 +43,27 @@ export async function POST(request: Request) {
         let query;
 
         if (id) {
+            const { data: existing, error: fetchErr } = await supabaseAdmin
+                .from('marketplace_configs')
+                .select('settings')
+                .eq('id', id)
+                .maybeSingle();
+
+            if (fetchErr) throw fetchErr;
+
+            const existingSettings =
+                existing?.settings && typeof existing.settings === 'object' ? existing.settings : {};
+
             query = supabaseAdmin
                 .from('marketplace_configs')
                 .update({
                     account_name: account_name || 'Tienda',
                     is_active: is_active ?? true,
                     settings: {
-                        client_id,
-                        client_secret
-                    }
+                        ...existingSettings,
+                        ...(client_id !== undefined ? { client_id } : {}),
+                        ...(client_secret ? { client_secret } : {}),
+                    },
                 })
                 .eq('id', id);
         } else {
@@ -59,7 +84,7 @@ export async function POST(request: Request) {
 
         if (error) throw error;
 
-        return NextResponse.json(data);
+        return NextResponse.json(sanitizeMeliConfig(data));
     } catch (error: any) {
         console.error('Error saving MeLi settings:', error);
         return NextResponse.json({ error: error.message }, { status: 500 });
