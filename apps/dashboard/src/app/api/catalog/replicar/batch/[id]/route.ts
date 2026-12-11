@@ -32,7 +32,39 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
             return NextResponse.json({ ok: false, error: iErr.message }, { status: 500 });
         }
 
-        return NextResponse.json({ ok: true, batch, items: items || [] });
+        let queue_info: {
+            ahead_jobs_count: number;
+            batch_pending_jobs: number;
+            batch_processing_jobs: number;
+            checked_at: string;
+        } | null = null;
+
+        if (batch.status === 'running') {
+            const batchRows = items || [];
+            const batchPending = batchRows.filter((r: any) => r.status === 'pending').length;
+            const batchProcessing = batchRows.filter((r: any) => r.status === 'processing').length;
+            const [{ count: criticalAhead }, { count: samePrioAhead }] = await Promise.all([
+                supabaseAdmin
+                    .from('jobs')
+                    .select('id', { count: 'exact', head: true })
+                    .in('status', ['pending', 'processing'])
+                    .lt('priority', 2),
+                supabaseAdmin
+                    .from('jobs')
+                    .select('id', { count: 'exact', head: true })
+                    .eq('status', 'pending')
+                    .eq('priority', 2)
+                    .lt('created_at', batch.created_at),
+            ]);
+            queue_info = {
+                ahead_jobs_count: (criticalAhead || 0) + (samePrioAhead || 0),
+                batch_pending_jobs: batchPending,
+                batch_processing_jobs: batchProcessing,
+                checked_at: new Date().toISOString(),
+            };
+        }
+
+        return NextResponse.json({ ok: true, batch, items: items || [], queue_info });
     } catch (err: any) {
         return NextResponse.json({ ok: false, error: err?.message || 'Error consultando lote' }, { status: 500 });
     }
@@ -98,7 +130,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                             type: 'replicate_item',
                             payload: { batch_id: id, batch_item_id: it.id },
                             status: 'pending',
-                            priority: 7,
+                            priority: 2,
                             max_attempts: 3,
                             scheduled_at: nowIso,
                         })),

@@ -50,6 +50,12 @@ export function BatchMonitorDrawer({
     const [batches, setBatches] = useState<any[]>([]);
     const [batchDetail, setBatchDetail] = useState<any>(null);
     const [items, setItems] = useState<any[]>([]);
+    const [queueInfo, setQueueInfo] = useState<{
+        ahead_jobs_count: number;
+        batch_pending_jobs: number;
+        batch_processing_jobs: number;
+        checked_at: string;
+    } | null>(null);
     const [loading, setLoading] = useState(false);
     const [actionLoading, setActionLoading] = useState<string | null>(null);
 
@@ -76,6 +82,7 @@ export function BatchMonitorDrawer({
             if (data?.ok) {
                 setBatchDetail(data.batch);
                 setItems(data.items || []);
+                setQueueInfo(data.queue_info || null);
             }
         } catch { /* silencioso */ }
         finally {
@@ -231,7 +238,14 @@ export function BatchMonitorDrawer({
 
                                 <div className="space-y-1">
                                     <div className="flex justify-between text-[11px] font-semibold">
-                                        <span className="text-[var(--text-muted)]">Progreso del lote</span>
+                                        <span className="text-[var(--text-muted)]">
+                                            Progreso del lote
+                                            {queueInfo?.checked_at && (
+                                                <span className="ml-1.5 font-mono text-[10px] text-[var(--text-faint)]">
+                                                    ({new Date(queueInfo.checked_at).toLocaleTimeString('es-MX', { hour12: false })})
+                                                </span>
+                                            )}
+                                        </span>
                                         <span className="font-mono text-[var(--text)]">{doneTotal} / {total} ({pct}%)</span>
                                     </div>
                                     <div className="w-full h-2.5 bg-[var(--surface)] rounded-full overflow-hidden border border-[var(--border)]">
@@ -240,6 +254,18 @@ export function BatchMonitorDrawer({
                                             style={{ width: `${pct}%` }}
                                         />
                                     </div>
+                                    {batchDetail.status === 'running' && queueInfo && (
+                                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] pt-1">
+                                            <Clock className="w-3.5 h-3.5 text-[var(--info)] shrink-0" />
+                                            <span>
+                                                {queueInfo.ahead_jobs_count > 0
+                                                    ? `En espera de turno: hay ${queueInfo.ahead_jobs_count} tarea(s) prioritaria(s) delante en la cola (ventas/stock). Avanzará automáticamente.`
+                                                    : queueInfo.batch_processing_jobs > 0
+                                                        ? `Procesando activamente (${queueInfo.batch_processing_jobs} en ejecución · ~2–4 ítems/min por IA + MeLi).`
+                                                        : 'En turno inmediato: esperando siguiente ciclo del worker (~30s).'}
+                                            </span>
+                                        </div>
+                                    )}
                                 </div>
 
                                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">

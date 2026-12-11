@@ -232,7 +232,7 @@ export async function POST(req: NextRequest) {
             type: 'replicate_item',
             payload: { batch_id: batch.id, batch_item_id: it.id },
             status: 'pending',
-            priority: 7,
+            priority: 2,
             max_attempts: 3,
             scheduled_at: nowIso,
         }));

@@ -43,13 +43,13 @@ const TOPIC_DEFAULTS: Record<string, {
     orders_v2: { window_seconds: 0,   dispatch_immediate: true,  priority: 0 },
     orders:    { window_seconds: 0,   dispatch_immediate: true,  priority: 0 },
     payments:  { window_seconds: 0,   dispatch_immediate: true,  priority: 0 },
-    items:     { window_seconds: 180, dispatch_immediate: false, priority: 2 },
+    items:     { window_seconds: 180, dispatch_immediate: false, priority: 4 },
     questions: { window_seconds: 300, dispatch_immediate: false, priority: 3 },
 };
 
 const TOPIC_PRIORITY: Record<string, number> = {
     orders_v2: 0, orders: 0, payments: 0,
-    items:     2,
+    items:     4,
     questions: 3,
 };
 

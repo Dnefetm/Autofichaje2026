@@ -2017,6 +2017,7 @@ export async function POST(req: NextRequest) {
                     ...(wantsPaused ? { pause_after_optin: true, zero_stock_after_optin: wantsZeroStock } : {}),
                 },
                 status: 'pending',
+                priority: 2,
                 max_attempts: 5,
                 scheduled_at: new Date(Date.now() + 60_000).toISOString(),
             });
