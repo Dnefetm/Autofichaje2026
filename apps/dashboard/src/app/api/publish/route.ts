@@ -1985,14 +1985,14 @@ export async function POST(req: NextRequest) {
             if (pubInserted?.id) {
                 persistedIds.push(pubInserted.id);
                 if (resolvedArticuloId) {
-                    const isFulfillment = (sourceData?.shipping?.logistic_type === 'fulfillment') || (sourceItem?.shipping?.logistic_type === 'fulfillment');
+                    const createdIsFulfillment = p.item?.raw?.shipping?.logistic_type === 'fulfillment';
                     const { error: mapErr } = await supabaseAdmin
                         .from('mapeo_publicacion_articulo')
                         .upsert({
                             publicacion_id:     pubInserted.id,
                             articulo_id:        resolvedArticuloId,
                             cantidad_requerida: effectivePackQty,
-                            sincronizar_stock:  !isFulfillment && !createdNewCatalogArticle,
+                            sincronizar_stock:  p.es_fuente_stock && !createdIsFulfillment && !createdNewCatalogArticle,
                         }, { onConflict: 'publicacion_id,articulo_id' });
                     if (mapErr) persistErrors.push(`mapeo ${p.item.item_id}: ${mapErr.message}`);
                 }
