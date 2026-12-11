@@ -687,16 +687,23 @@ async function handleReplicateItem(
         publishBody.stock_override = 0;
     }
 
-    const { POST: publishPost } = await import('@/app/api/publish/route');
-    const invokePublish = async () => {
-        const req = new NextRequest('http://localhost/api/publish', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(publishBody),
-        });
-        const res = await publishPost(req);
-        const json = await res.json().catch(() => ({}));
-        return { res, json };
+    const invokePublish = async (): Promise<{ res: { status: number }; json: any }> => {
+        try {
+            const { POST: publishPost } = await import('@/app/api/publish/route');
+            const req = new NextRequest('http://localhost/api/publish', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(publishBody),
+            });
+            const res = await publishPost(req);
+            const json = await res.json().catch(() => ({}));
+            return { res, json };
+        } catch (err: any) {
+            return {
+                res: { status: 500 },
+                json: { ok: false, error: err?.message || String(err) },
+            };
+        }
     };
 
     let attemptRes = await invokePublish();
@@ -825,6 +832,23 @@ async function handleReplicateItem(
     return { done: true };
 }
 
+async function markReplicateItemFailedOnJobExhausted(job: any, errMsg: string): Promise<void> {
+    if (job?.type !== 'replicate_item' || !job?.payload?.batch_item_id || !job?.payload?.batch_id) return;
+    try {
+        await supabaseAdmin
+            .from('replication_batch_items')
+            .update({
+                status: 'failed_error',
+                error_code: 'job_failed',
+                error_message: String(errMsg || 'Job agotó reintentos').slice(0, 1500),
+                updated_at: new Date().toISOString(),
+            })
+            .eq('id', job.payload.batch_item_id)
+            .in('status', ['pending', 'processing']);
+        await syncReplicationBatchProgress(supabaseAdmin, job.payload.batch_id);
+    } catch { /* no bloqueante */ }
+}
+
 async function processOneJob(job: any, meli: MeliAdapter): Promise<{ done: boolean; checkpoint?: any; rescheduled?: boolean }> {
 const maxAttempts = job.max_attempts || 3;
 if ((job.attempts || 0) >= maxAttempts) {
@@ -833,6 +857,7 @@ const errorLog = (job.error_log && !String(job.error_log).startsWith('Zombie kil
 ? job.error_log
 : `Agotados ${maxAttempts} intentos sin error registrado`;
 await supabaseAdmin.from('jobs').update({ status: 'failed', error_log: errorLog }).eq('id', job.id);
+await markReplicateItemFailedOnJobExhausted(job, errorLog);
 return { done: true };
 }
 
@@ -934,6 +959,7 @@ const isFinal = nextAttempt >= (job.max_attempts || 5);
 await supabaseAdmin.from('jobs').update({ status: isFinal ? 'failed' : 'pending', attempts: nextAttempt, processed_at: new Date().toISOString(), error_log: error.message || errMessage, scheduled_at: new Date(Date.now() + Math.pow(2, nextAttempt) * 1000).toISOString() }).eq('id', job.id);
 
 if (isFinal) {
+await markReplicateItemFailedOnJobExhausted(job, error.message || errMessage);
 try {
 await supabaseAdmin.from('system_alerts').insert({ level: 'warning', type: 'job_dlq', message: `Job ${job.id} (${job.type}) fracasó tras ${nextAttempt} intentos.`, metadata: { job_id: job.id, final_error: error.message } });
 } catch (_) { /* No fallar si system_alerts no existe */ }
