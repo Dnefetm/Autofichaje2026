@@ -48,9 +48,10 @@ function ReplicarContent() {
     const [brand, setBrand] = useState('');
     const [categoryId, setCategoryId] = useState('');
     const [catalogFilter, setCatalogFilter] = useState('all');
-    const [mappedFilter, setMappedFilter] = useState('all');
+    const [mappedFilter, setMappedFilter] = useState<'mapped' | 'unmapped'>('mapped');
     const [stockFilter, setStockFilter] = useState('all');
     const [facets, setFacets] = useState<{ brands: string[]; categories: string[] }>({ brands: [], categories: [] });
+    const [tabCounts, setTabCounts] = useState<{ mapped: number; unmapped: number }>({ mapped: 0, unmapped: 0 });
 
     // Datos y paginación
     const [items, setItems] = useState<any[]>([]);
@@ -137,7 +138,7 @@ function ReplicarContent() {
                 if (brand) qs.set('brand', brand);
                 if (categoryId) qs.set('category_id', categoryId);
                 if (catalogFilter !== 'all') qs.set('catalog_filter', catalogFilter);
-                if (mappedFilter !== 'all') qs.set('mapped_filter', mappedFilter);
+                qs.set('mapped_filter', mappedFilter);
                 if (stockFilter !== 'all') qs.set('stock_filter', stockFilter);
             }
             const res = await fetch(`/api/catalog/replicar/candidates?${qs.toString()}`);
@@ -146,14 +147,22 @@ function ReplicarContent() {
             const rows = data.items || [];
             setItems(rows);
             setTotalCount(Number(data.total_count || rows.length));
+            if (data.tab_counts) setTabCounts(data.tab_counts);
 
-            // Si entramos en modo directo (?ids=...), preseleccionar automáticamente
+            // Si entramos en modo directo (?ids=...), priorizar y preseleccionar mapeadas sin mezclar
             if (directIds.length > 0 && selectedMap.size === 0 && rows.length > 0) {
+                const mappedRows = rows.filter((r: any) => Boolean(r.articulo_id || r.esta_mapeado));
+                const preselect = (mappedRows.length > 0 && mappedRows.length < rows.length)
+                    ? mappedRows.slice(0, MAX_BATCH)
+                    : rows.slice(0, MAX_BATCH);
                 const nextMap = new Map<string, any>();
-                for (const r of rows.slice(0, MAX_BATCH)) {
+                for (const r of preselect) {
                     nextMap.set(r.publicacion_id, r);
                 }
                 setSelectedMap(nextMap);
+                if (mappedRows.length > 0 && mappedRows.length < rows.length) {
+                    toast.info(`Se preseleccionaron ${nextMap.size} mapeadas; las sin mapear quedan aparte para no mezclarlas.`);
+                }
             }
         } catch (err: any) {
             toast.error(err?.message || 'Error consultando candidatas');
@@ -175,6 +184,28 @@ function ReplicarContent() {
         setPage(0);
     }
 
+    const isRowMapped = (it: any) => Boolean(it?.articulo_id || it?.esta_mapeado);
+
+    const selectedStats = useMemo(() => {
+        let mappedCount = 0;
+        let unmappedCount = 0;
+        for (const it of selectedMap.values()) {
+            if (isRowMapped(it)) mappedCount++;
+            else unmappedCount++;
+        }
+        return { mappedCount, unmappedCount, hasMixed: mappedCount > 0 && unmappedCount > 0 };
+    }, [selectedMap]);
+
+    function switchMappedTab(nextTab: 'mapped' | 'unmapped') {
+        if (nextTab === mappedFilter) return;
+        if (selectedMap.size > 0) {
+            setSelectedMap(new Map());
+            toast.info('Selección reiniciada para no mezclar mapeadas con sin mapear');
+        }
+        setMappedFilter(nextTab);
+        setPage(0);
+    }
+
     function toggleSelectRow(item: any) {
         setSelectedMap(prev => {
             const next = new Map(prev);
@@ -185,6 +216,13 @@ function ReplicarContent() {
                     toast.warning(`Máximo ${MAX_BATCH} publicaciones por lote`);
                     return prev;
                 }
+                if (next.size > 0) {
+                    const first = next.values().next().value;
+                    if (isRowMapped(first) !== isRowMapped(item)) {
+                        toast.warning('No mezcles publicaciones mapeadas y sin mapear en el mismo lote.');
+                        return prev;
+                    }
+                }
                 next.set(item.publicacion_id, item);
             }
             return next;
@@ -194,9 +232,19 @@ function ReplicarContent() {
     function selectVisibleUpToLimit() {
         setSelectedMap(prev => {
             const next = new Map(prev);
+            const first = next.size > 0 ? next.values().next().value : null;
+            const targetMapped = first != null ? isRowMapped(first) : (items[0] ? isRowMapped(items[0]) : true);
+            let skippedMixed = 0;
             for (const it of items) {
                 if (next.size >= MAX_BATCH) break;
+                if (isRowMapped(it) !== targetMapped) {
+                    skippedMixed++;
+                    continue;
+                }
                 if (!next.has(it.publicacion_id)) next.set(it.publicacion_id, it);
+            }
+            if (skippedMixed > 0) {
+                toast.info(`Se omitieron ${skippedMixed} fila(s) del otro grupo para no mezclar mapeadas con sin mapear.`);
             }
             return next;
         });
@@ -368,21 +416,53 @@ function ReplicarContent() {
                     </div>
 
                     {directIds.length > 0 && (
-                        <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--info)]/10 border border-[var(--info)]/30 text-xs text-[var(--info)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--info)]/10 border border-[var(--info)]/30 text-xs text-[var(--info)]">
                             <span>
                                 Mostrando <strong>{directIds.length}</strong> publicación(es) seleccionadas desde Vitrinas de MeLi.
                             </span>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setDirectIds([]);
-                                    setSelectedMap(new Map());
-                                    setPage(0);
-                                }}
-                                className="font-bold underline"
-                            >
-                                Ver todas las candidatas faltantes
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {items.some(it => isRowMapped(it)) && items.some(it => !isRowMapped(it)) && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const m = new Map<string, any>();
+                                                for (const it of items) {
+                                                    if (isRowMapped(it) && m.size < MAX_BATCH) m.set(it.publicacion_id, it);
+                                                }
+                                                setSelectedMap(m);
+                                            }}
+                                            className="px-2 py-1 rounded bg-[var(--ok)]/15 text-[var(--ok)] font-bold hover:brightness-110"
+                                        >
+                                            Seleccionar solo mapeadas ({items.filter(it => isRowMapped(it)).length})
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const m = new Map<string, any>();
+                                                for (const it of items) {
+                                                    if (!isRowMapped(it) && m.size < MAX_BATCH) m.set(it.publicacion_id, it);
+                                                }
+                                                setSelectedMap(m);
+                                            }}
+                                            className="px-2 py-1 rounded bg-[var(--warn)]/15 text-[var(--warn)] font-bold hover:brightness-110"
+                                        >
+                                            Seleccionar solo sin mapear ({items.filter(it => !isRowMapped(it)).length})
+                                        </button>
+                                    </>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setDirectIds([]);
+                                        setSelectedMap(new Map());
+                                        setPage(0);
+                                    }}
+                                    className="font-bold underline"
+                                >
+                                    Ver todas las candidatas faltantes
+                                </button>
+                            </div>
                         </div>
                     )}
 
@@ -449,58 +529,99 @@ function ReplicarContent() {
                         </label>
                     </div>
 
-                    {/* Filtros (ocultos en modo selección directa) */}
+                    {/* Pestañas estrictas: Mapeadas (prioridad) vs Sin mapear + Filtros */}
                     {directIds.length === 0 && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
-                            <div className="relative lg:col-span-2">
-                                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]" />
-                                <input
-                                    type="text"
-                                    value={search}
-                                    onChange={e => setSearch(e.target.value)}
-                                    placeholder="Buscar título, MLM, SKU, marca, artículo…"
-                                    className="w-full pl-8 pr-3 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
-                                />
-                            </div>
-                            <select
-                                value={brand}
-                                onChange={e => { setBrand(e.target.value); setPage(0); }}
-                                className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
-                            >
-                                <option value="">Todas las marcas</option>
-                                {facets.brands.map(b => <option key={b} value={b}>{b}</option>)}
-                            </select>
-                            <select
-                                value={categoryId}
-                                onChange={e => { setCategoryId(e.target.value); setPage(0); }}
-                                className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)] font-mono"
-                            >
-                                <option value="">Todas categorías</option>
-                                {facets.categories.map(c => <option key={c} value={c}>{c}</option>)}
-                            </select>
-                            <select
-                                value={catalogFilter}
-                                onChange={e => { setCatalogFilter(e.target.value); setPage(0); }}
-                                className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
-                            >
-                                <option value="all">Catálogo: Todos</option>
-                                <option value="with_catalog">Con catálogo vinculado</option>
-                                <option value="without_catalog">Solo tradicional</option>
-                            </select>
-                            <div className="flex gap-1.5">
-                                <select
-                                    value={mappedFilter}
-                                    onChange={e => { setMappedFilter(e.target.value); setPage(0); }}
-                                    className="flex-1 px-2 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                        <div className="space-y-3">
+                            <div className="flex flex-wrap gap-2 border-b border-[var(--border)] pb-2.5">
+                                <button
+                                    type="button"
+                                    onClick={() => switchMappedTab('mapped')}
+                                    className={cn(
+                                        'inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all',
+                                        mappedFilter === 'mapped'
+                                            ? 'bg-[var(--ok)]/15 text-[var(--ok)] border-[var(--ok)]/40 shadow-sm'
+                                            : 'bg-[var(--surface)] text-[var(--text-muted)] border-[var(--border)] hover:bg-[var(--surface-2)]',
+                                    )}
                                 >
-                                    <option value="all">Mapeo: Todos</option>
-                                    <option value="mapped">Mapeadas</option>
-                                    <option value="unmapped">Sin mapear</option>
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Mapeadas · Stock automático</span>
+                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-[var(--ok)]/20 text-[var(--ok)]">
+                                        {tabCounts.mapped.toLocaleString()}
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => switchMappedTab('unmapped')}
+                                    className={cn(
+                                        'inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all',
+                                        mappedFilter === 'unmapped'
+                                            ? 'bg-[var(--warn)]/15 text-[var(--warn)] border-[var(--warn)]/40 shadow-sm'
+                                            : 'bg-[var(--surface)] text-[var(--text-muted)] border-[var(--border)] hover:bg-[var(--surface-2)]',
+                                    )}
+                                >
+                                    <AlertCircle className="w-3.5 h-3.5" />
+                                    <span>Sin mapear · Revisar / Mapear primero</span>
+                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-[var(--warn)]/20 text-[var(--warn)]">
+                                        {tabCounts.unmapped.toLocaleString()}
+                                    </span>
+                                </button>
+                            </div>
+
+                            {mappedFilter === 'unmapped' && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[var(--warn)]/10 border border-[var(--warn)]/30 text-xs text-[var(--warn)]">
+                                    <span>
+                                        Estas publicaciones aún no están ligadas al Catálogo Maestro: <strong>no tendrán control automático de stock de bodega</strong> hasta mapearlas. Ábrelas para mapearlas primero o replícalas en un lote separado.
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => loadCandidates(page)}
+                                        className="px-2.5 py-1 rounded-lg bg-[var(--warn)]/20 font-bold hover:brightness-110 shrink-0"
+                                    >
+                                        Recargar lista
+                                    </button>
+                                </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
+                                <div className="relative lg:col-span-2">
+                                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]" />
+                                    <input
+                                        type="text"
+                                        value={search}
+                                        onChange={e => setSearch(e.target.value)}
+                                        placeholder="Buscar título, MLM, SKU, marca, artículo…"
+                                        className="w-full pl-8 pr-3 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                                    />
+                                </div>
+                                <select
+                                    value={brand}
+                                    onChange={e => { setBrand(e.target.value); setPage(0); }}
+                                    className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                                >
+                                    <option value="">Todas las marcas</option>
+                                    {facets.brands.map(b => <option key={b} value={b}>{b}</option>)}
+                                </select>
+                                <select
+                                    value={categoryId}
+                                    onChange={e => { setCategoryId(e.target.value); setPage(0); }}
+                                    className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)] font-mono"
+                                >
+                                    <option value="">Todas categorías</option>
+                                    {facets.categories.map(c => <option key={c} value={c}>{c}</option>)}
+                                </select>
+                                <select
+                                    value={catalogFilter}
+                                    onChange={e => { setCatalogFilter(e.target.value); setPage(0); }}
+                                    className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                                >
+                                    <option value="all">Catálogo: Todos</option>
+                                    <option value="with_catalog">Con catálogo vinculado</option>
+                                    <option value="without_catalog">Solo tradicional</option>
                                 </select>
                                 <select
                                     value={stockFilter}
                                     onChange={e => { setStockFilter(e.target.value); setPage(0); }}
-                                    className="flex-1 px-2 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                                    className="px-2.5 py-2 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
                                 >
                                     <option value="all">Stock: Todos</option>
                                     <option value="with_stock">Con stock</option>
@@ -538,7 +659,7 @@ function ReplicarContent() {
 
                     <Btn
                         onClick={runPreflight}
-                        disabled={selectedMap.size === 0 || !sourceId || !targetId || sourceId === targetId}
+                        disabled={selectedMap.size === 0 || selectedStats.hasMixed || !sourceId || !targetId || sourceId === targetId}
                         icon={<Sparkles className="w-4 h-4" />}
                     >
                         Pre-vuelo y Copiar ({selectedMap.size})
@@ -639,7 +760,17 @@ function ReplicarContent() {
                                                             {it.articulo_id} (×{it.cantidad_requerida || 1})
                                                         </p>
                                                     ) : (
-                                                        <p className="text-[10px] text-[var(--warn)] font-semibold">Sin mapear</p>
+                                                        <div className="flex flex-col items-start gap-0.5">
+                                                            <p className="text-[10px] text-[var(--warn)] font-semibold">Sin mapear</p>
+                                                            <Link
+                                                                href={`/catalog/external/${it.publicacion_id}`}
+                                                                target="_blank"
+                                                                onClick={e => e.stopPropagation()}
+                                                                className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[var(--accent)] hover:underline"
+                                                            >
+                                                                Mapear ficha <ExternalLink className="w-2.5 h-2.5" />
+                                                            </Link>
+                                                        </div>
                                                     )}
                                                     <p className="font-mono text-[10px] text-[var(--text-muted)] mt-0.5">
                                                         GTIN: {effectiveGtin || '—'}

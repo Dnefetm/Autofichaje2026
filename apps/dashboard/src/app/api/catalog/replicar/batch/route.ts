@@ -159,6 +159,15 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ ok: false, error: 'Todas las filas seleccionadas quedaron deduplicadas sin ítems por procesar' }, { status: 400 });
         }
 
+        const hasMapped = prepared.some(x => Boolean(x.articulo_id));
+        const hasUnmapped = prepared.some(x => !x.articulo_id);
+        if (hasMapped && hasUnmapped) {
+            return NextResponse.json({
+                ok: false,
+                error: 'No se pueden mezclar publicaciones mapeadas (stock automático) y sin mapear en el mismo lote. Replica cada grupo por separado o mapea las pendientes primero.',
+            }, { status: 400 });
+        }
+
         // Evitar duplicar ítems que ya están en ejecución o completados recientemente en otro lote vivo hacia la misma cuenta destino
         const candidateKeys = prepared.map(x => x.idempotency_key);
         const { data: existingActiveItems } = await supabaseAdmin

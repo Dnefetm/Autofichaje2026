@@ -21,7 +21,7 @@ export async function GET(req: NextRequest) {
         const brand = sp.get('brand')?.trim() || null;
         const categoryId = sp.get('category_id')?.trim() || null;
         const catalogFilter = sp.get('catalog_filter')?.trim() || 'all';
-        const mappedFilter = sp.get('mapped_filter')?.trim() || 'all';
+        const mappedFilter = sp.get('mapped_filter')?.trim() || 'mapped';
         const stockFilter = sp.get('stock_filter')?.trim() || 'all';
         const limit = Math.min(Math.max(parseInt(sp.get('limit') || '50', 10) || 50, 1), 100);
         const offset = Math.max(parseInt(sp.get('offset') || '0', 10) || 0, 0);
@@ -170,11 +170,16 @@ export async function GET(req: NextRequest) {
                 };
             });
 
+            items.sort((a, b) => Number(Boolean(b.articulo_id || b.esta_mapeado)) - Number(Boolean(a.articulo_id || a.esta_mapeado)));
+            const mappedCount = items.filter(i => Boolean(i.articulo_id || i.esta_mapeado)).length;
+            const unmappedCount = items.length - mappedCount;
+
             return NextResponse.json({
                 ok: true,
                 mode: 'selected_ids',
                 items,
                 total_count: items.length,
+                tab_counts: { mapped: mappedCount, unmapped: unmappedCount },
                 ...(facets ? { facets } : {}),
             });
         }
@@ -187,18 +192,35 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({ ok: false, error: 'La cuenta origen y destino deben ser distintas' }, { status: 400 });
         }
 
-        const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
-            p_source_marketplace_id: sourceId,
-            p_target_marketplace_id: targetId,
-            p_search: search,
-            p_brand: brand,
-            p_category_id: categoryId,
-            p_catalog_filter: catalogFilter,
-            p_mapped_filter: mappedFilter,
-            p_stock_filter: stockFilter,
-            p_limit: limit,
-            p_offset: offset,
-        });
+        const oppositeFilter = mappedFilter === 'mapped' ? 'unmapped' : (mappedFilter === 'unmapped' ? 'mapped' : null);
+        const [{ data: rpcData, error: rpcErr }, oppositeRes] = await Promise.all([
+            supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
+                p_source_marketplace_id: sourceId,
+                p_target_marketplace_id: targetId,
+                p_search: search,
+                p_brand: brand,
+                p_category_id: categoryId,
+                p_catalog_filter: catalogFilter,
+                p_mapped_filter: mappedFilter,
+                p_stock_filter: stockFilter,
+                p_limit: limit,
+                p_offset: offset,
+            }),
+            oppositeFilter
+                ? supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
+                    p_source_marketplace_id: sourceId,
+                    p_target_marketplace_id: targetId,
+                    p_search: search,
+                    p_brand: brand,
+                    p_category_id: categoryId,
+                    p_catalog_filter: catalogFilter,
+                    p_mapped_filter: oppositeFilter,
+                    p_stock_filter: stockFilter,
+                    p_limit: 1,
+                    p_offset: 0,
+                })
+                : Promise.resolve({ data: null as any, error: null }),
+        ]);
 
         if (rpcErr) {
             return NextResponse.json({ ok: false, error: rpcErr.message }, { status: 500 });
@@ -206,12 +228,20 @@ export async function GET(req: NextRequest) {
 
         const items = Array.isArray(rpcData) ? rpcData : [];
         const totalCount = items.length > 0 ? Number(items[0].total_count || items.length) : 0;
+        const oppRows = Array.isArray(oppositeRes?.data) ? oppositeRes.data : [];
+        const oppositeCount = oppRows.length > 0 ? Number(oppRows[0].total_count || 0) : 0;
+        const tabCounts = oppositeFilter
+            ? (mappedFilter === 'mapped'
+                ? { mapped: totalCount, unmapped: oppositeCount }
+                : { mapped: oppositeCount, unmapped: totalCount })
+            : undefined;
 
         return NextResponse.json({
             ok: true,
             mode: 'discovery',
             items,
             total_count: totalCount,
+            ...(tabCounts ? { tab_counts: tabCounts } : {}),
             ...(facets ? { facets } : {}),
         });
     } catch (err: any) {

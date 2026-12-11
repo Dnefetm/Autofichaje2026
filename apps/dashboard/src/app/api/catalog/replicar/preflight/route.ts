@@ -274,7 +274,7 @@ export async function POST(req: NextRequest) {
                     warnings.push('Sin regla/costo activo para Motor V2 destino (usará precio origen o 0).');
                 }
             } else if (!artId) {
-                warnings.push('Sin artículo mapeado en Catálogo Maestro.');
+                warnings.push('Sin artículo mapeado en Catálogo Maestro (no tendrá control automático de stock de bodega hasta mapearla).');
             }
             if (!targetPrice || targetPrice <= 0) {
                 blockers.push('Precio final en $0: requiere costo/regla o conservar precio origen válido.');
