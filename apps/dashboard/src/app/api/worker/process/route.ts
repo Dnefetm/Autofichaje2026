@@ -410,10 +410,49 @@ async function handleCatalogOptin(job: any, meli: MeliAdapter): Promise<{ done: 
     }
 
     // 2. Tradicional activa → ejecutar optin.
-    const createdCatalog = await (meli as any).optinCatalogListing(marketplace_id, {
-        item_id,
-        catalog_product_id,
-    });
+    let createdCatalog: any = null;
+    try {
+        createdCatalog = await (meli as any).optinCatalogListing(marketplace_id, {
+            item_id,
+            catalog_product_id,
+        });
+    } catch (optinErr: any) {
+        const msg = String(optinErr?.message || optinErr || '');
+        const isTransient = /must be active|picture_download_pending|429|5\d\d|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+        if (isTransient) {
+            throw optinErr;
+        }
+        // Rechazo definitivo 400 (ej. catalog_product_id.invalid / domain mismatch): no reintentar ni dejar waiting_optin.
+        await supabaseAdmin.from('jobs').update({
+            status: 'failed',
+            attempts: (job.attempts || 0) + 1,
+            processed_at: new Date().toISOString(),
+            error_log: `Optin catálogo rechazado definitivo: ${msg}`.slice(0, 1500),
+        }).eq('id', job.id);
+        try {
+            const { data: rbRows } = await supabaseAdmin
+                .from('replication_batch_items')
+                .update({
+                    status: 'optin_failed',
+                    error_code: /domain|catalog_product_id\.invalid/i.test(msg) ? 'catalog_domain_mismatch' : 'optin_rejected',
+                    error_message: `Tradicional creada; catálogo rechazado por MeLi: ${msg}`.slice(0, 1500),
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('target_item_id', item_id)
+                .eq('status', 'waiting_optin')
+                .select('batch_id');
+            for (const bid of new Set((rbRows || []).map((r: any) => r.batch_id).filter(Boolean))) {
+                await syncReplicationBatchProgress(supabaseAdmin, bid as string);
+            }
+        } catch { /* no bloqueante */ }
+        if (job.payload?.pause_after_optin) {
+            if (job.payload?.zero_stock_after_optin) {
+                try { await meli.updateStock(marketplace_id, [{ itemId: item_id, quantity: 0 }]); } catch { /* best-effort */ }
+            }
+            try { await meli.pauseListing(marketplace_id, item_id); } catch { /* best-effort */ }
+        }
+        return { done: true };
+    }
 
     // 3. Persistir el catálogo (pasos que se saltaron al diferir el optin).
     const { data: tradPub } = await supabaseAdmin
@@ -628,7 +667,7 @@ async function handleReplicateItem(
         }
     }
 
-    // 2. Buffer anti-race (stock físico === 1 -> pausar con stock 0 en secundaria)
+    // 2. Buffer anti-race (stock en packs ≤ 1 -> pausar con stock 0 en secundaria)
     let forcePausedBuffer = false;
     let forceZeroStock = false;
     if (policies.stock_buffer_two_accounts && batchItem.articulo_id && !meta.force_active_single_unit) {
@@ -639,7 +678,9 @@ async function handleReplicateItem(
             .maybeSingle();
         if (inv) {
             const avail = Math.max(0, Number(inv.physical_stock || 0) + Number(inv.dropship_stock || 0) - Number(inv.reserved_stock || 0));
-            if (avail <= 1) {
+            const packQty = Math.max(1, Number(batchItem.cantidad_requerida || 1));
+            const availPacks = Math.floor(avail / packQty);
+            if (availPacks <= 1) {
                 forcePausedBuffer = true;
                 forceZeroStock = true;
             }
@@ -797,7 +838,8 @@ async function handleReplicateItem(
 
     // Éxito
     const okJson = attemptRes.json;
-    const optinDeferred = Boolean(okJson.trace?.paso_14c_optin_diferido?.encolado);
+    const optinDeferred = Boolean(okJson.optin_pendiente ?? okJson.trace?.paso_14c_optin_diferido?.encolado);
+    const optinPermanentErr = okJson.optin_error ? String(okJson.optin_error) : null;
     let targetPubId: string | null = null;
     if (okJson.item_id) {
         const { data: pRow } = await supabaseAdmin
@@ -813,17 +855,23 @@ async function handleReplicateItem(
     const appliedPrice = okJson.trace?.paso_9_titulo?.price_final ?? okJson.trace?.paso_3_precio?.sale_price ?? null;
     const appliedTitle = okJson.trace?.paso_9_titulo?.family_name_up || okJson.trace?.paso_9_titulo?.title_legacy || okJson.title || null;
 
+    const finalItemStatus = optinPermanentErr ? 'optin_failed' : (optinDeferred ? 'waiting_optin' : 'completed');
+    const finalErrCode = optinPermanentErr ? (/domain|catalog_product_id\.invalid/i.test(optinPermanentErr) ? 'catalog_domain_mismatch' : 'optin_rejected') : null;
+    const finalErrMsg = optinPermanentErr
+        ? `Tradicional creada; catálogo rechazado por MeLi: ${optinPermanentErr}`.slice(0, 1500)
+        : (optinDeferred ? 'Tradicional creada; catálogo diferido en cola de optin' : null);
+
     await supabaseAdmin
         .from('replication_batch_items')
         .update({
-            status: optinDeferred ? 'waiting_optin' : 'completed',
+            status: finalItemStatus,
             target_publicacion_id: targetPubId,
             target_item_id: okJson.item_id ?? null,
             target_catalog_item_id: okJson.item_id_catalogo ?? null,
             applied_price: appliedPrice != null ? Number(appliedPrice) : null,
             applied_title: appliedTitle,
-            error_code: null,
-            error_message: optinDeferred ? 'Tradicional creada; catálogo diferido en cola de optin' : null,
+            error_code: finalErrCode,
+            error_message: finalErrMsg,
             updated_at: new Date().toISOString(),
         })
         .eq('id', batchItem.id);
@@ -833,6 +881,25 @@ async function handleReplicateItem(
 }
 
 async function markReplicateItemFailedOnJobExhausted(job: any, errMsg: string): Promise<void> {
+    if (job?.type === 'catalog_optin' && job?.payload?.item_id) {
+        try {
+            const { data: rbRows } = await supabaseAdmin
+                .from('replication_batch_items')
+                .update({
+                    status: 'optin_failed',
+                    error_code: /domain|catalog_product_id\.invalid/i.test(String(errMsg || '')) ? 'catalog_domain_mismatch' : 'optin_job_exhausted',
+                    error_message: `Tradicional creada; optin falló tras reintentos: ${String(errMsg || 'Job agotó reintentos')}`.slice(0, 1500),
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('target_item_id', job.payload.item_id)
+                .eq('status', 'waiting_optin')
+                .select('batch_id');
+            for (const bid of new Set((rbRows || []).map((r: any) => r.batch_id).filter(Boolean))) {
+                await syncReplicationBatchProgress(supabaseAdmin, bid as string);
+            }
+        } catch { /* no bloqueante */ }
+        return;
+    }
     if (job?.type !== 'replicate_item' || !job?.payload?.batch_item_id || !job?.payload?.batch_id) return;
     try {
         await supabaseAdmin

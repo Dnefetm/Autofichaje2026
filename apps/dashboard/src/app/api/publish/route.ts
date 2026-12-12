@@ -258,6 +258,7 @@ export async function POST(req: NextRequest) {
         let sourceItem: any = null;
         let sourceData: any = null;
         let sourcePackQty: number | null = null;
+        let sourceKitComponents: Array<{ articulo_id: string; cantidad_requerida: number }> = [];
 
         if (source_marketplace_id && source_item_id) {
             try {
@@ -318,6 +319,7 @@ export async function POST(req: NextRequest) {
                     catalog_product_id: sourceItem.catalog_product_id ?? null,
                     catalog_listing:    sourceItem.catalog_listing === true,
                     condition:          sourceItem.condition ?? null,
+                    es_bundle:          Array.isArray(sourceItem.attributes) && sourceItem.attributes.some((a: any) => a?.id === 'IS_KIT' && (a?.value_id === '242085' || String(a?.value_name || '').toLowerCase() === 'sí' || String(a?.value_name || '').toLowerCase() === 'si')),
                 };
 
                 trace.paso_0_5_source = {
@@ -345,19 +347,32 @@ export async function POST(req: NextRequest) {
                     .maybeSingle();
 
                 if (srcPub?.id) {
-                    const { data: srcMap } = await supabaseAdmin
+                    const { data: srcMaps } = await supabaseAdmin
                         .from('mapeo_publicacion_articulo')
                         .select('articulo_id, cantidad_requerida')
                         .eq('publicacion_id', srcPub.id)
-                        .limit(1)
-                        .maybeSingle();
+                        .order('cantidad_requerida', { ascending: false });
 
-                    if (srcMap?.cantidad_requerida) {
-                        sourcePackQty = Number(srcMap.cantidad_requerida);
-                    }
-                    if (!resolvedArticuloId && srcMap?.articulo_id) {
-                        resolvedArticuloId = srcMap.articulo_id;
-                        trace.paso_0_5_articulo_resuelto = { desde: 'mapeo_origen', articulo_id: resolvedArticuloId, cantidad_requerida: sourcePackQty };
+                    if (Array.isArray(srcMaps) && srcMaps.length > 0) {
+                        sourceKitComponents = srcMaps
+                            .filter((m: any) => Boolean(m?.articulo_id))
+                            .map((m: any) => ({
+                                articulo_id: String(m.articulo_id),
+                                cantidad_requerida: Math.max(1, Number(m.cantidad_requerida || 1)),
+                            }));
+                        const primaryMap = sourceKitComponents[0];
+                        if (primaryMap?.cantidad_requerida) {
+                            sourcePackQty = primaryMap.cantidad_requerida;
+                        }
+                        if (!resolvedArticuloId && primaryMap?.articulo_id) {
+                            resolvedArticuloId = primaryMap.articulo_id;
+                            trace.paso_0_5_articulo_resuelto = {
+                                desde: sourceKitComponents.length > 1 ? 'mapeo_origen_kit' : 'mapeo_origen',
+                                articulo_id: resolvedArticuloId,
+                                cantidad_requerida: sourcePackQty,
+                                componentes_kit: sourceKitComponents.length,
+                            };
+                        }
                     }
                 }
             }
@@ -719,20 +734,59 @@ export async function POST(req: NextRequest) {
         const sourceIsFulfillment = (sourceData?.shipping?.logistic_type === 'fulfillment') || (sourceItem?.shipping?.logistic_type === 'fulfillment');
 
         // -- 4. Calcular stock disponible --------------------------------------
+        // Cantidad de piezas del paquete (también antes de paso 4 para dividir inventario físico).
+        const effectivePackQty = Math.max(1, Number(cantidad_requerida ?? (body as any)?.pack_quantity ?? sourcePackQty ?? 1));
+        const isUuidStr = (v: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+
         // inventory_snapshot.sku almacena articulo_id (migración V27).
         // Si el proveedor tiene política de stock (fijo/proveedor), tiene prioridad.
         let stock = 0;
         let stockFailed = false;
         let stockOrigen = 'fisico';
+        const computeArticlePublishableStock = async (artId: string, qty: number): Promise<{ raw: number; packs: number; modo: string }> => {
+            if (isUuidStr(artId)) {
+                const { data: stockPol } = await supabaseAdmin.rpc('fn_stock_publicable', { p_articulo_id: artId });
+                if (stockPol && stockPol.modo && stockPol.stock != null) {
+                    const rawVal = Math.max(0, Number(stockPol.stock) || 0);
+                    const modo = String(stockPol.modo);
+                    const packs = (modo === 'fisico' || modo === 'proveedor') && qty > 1
+                        ? Math.floor(rawVal / qty)
+                        : rawVal;
+                    return { raw: rawVal, packs, modo };
+                }
+            }
+            const { SKU_Service } = await import('@gestor/shared/sku-service');
+            const rawVal = Math.max(0, Number(await SKU_Service.calculateAvailableStock(artId)) || 0);
+            const packs = qty > 1 ? Math.floor(rawVal / qty) : rawVal;
+            return { raw: rawVal, packs, modo: 'fisico' };
+        };
+
         if (resolvedArticuloId) {
             try {
-                const { data: stockPol } = await supabaseAdmin.rpc('fn_stock_publicable', { p_articulo_id: resolvedArticuloId });
-                if (stockPol && stockPol.modo && stockPol.stock != null) {
-                    stock = Number(stockPol.stock) || 0;
-                    stockOrigen = String(stockPol.modo);
+                if (sourceKitComponents.length > 1) {
+                    const compResults = await Promise.all(
+                        sourceKitComponents.map((c) => computeArticlePublishableStock(c.articulo_id, c.cantidad_requerida)),
+                    );
+                    stock = Math.min(...compResults.map((r) => r.packs));
+                    stockOrigen = 'kit_min';
+                    trace.paso_4_stock = {
+                        pack_qty: effectivePackQty,
+                        componentes_kit: sourceKitComponents.map((c, idx) => ({
+                            articulo_id: c.articulo_id,
+                            cantidad_requerida: c.cantidad_requerida,
+                            raw: compResults[idx].raw,
+                            packs: compResults[idx].packs,
+                            modo: compResults[idx].modo,
+                        })),
+                    };
                 } else {
-                    const { SKU_Service } = await import('@gestor/shared/sku-service');
-                    stock = await SKU_Service.calculateAvailableStock(resolvedArticuloId);
+                    const stRes = await computeArticlePublishableStock(resolvedArticuloId, effectivePackQty);
+                    stock = stRes.packs;
+                    stockOrigen = stRes.modo;
+                    trace.paso_4_stock = {
+                        raw_stock: stRes.raw,
+                        pack_qty: effectivePackQty,
+                    };
                 }
             } catch (stockErr: any) {
                 stockFailed = true;
@@ -816,9 +870,164 @@ export async function POST(req: NextRequest) {
             alternativas: category_info?.candidates || [],
         };
 
-        // Cantidad de piezas del paquete. Se multiplica el COSTO base (no el precio de venta)
-        // para que el envío fijo se cobre una sola vez y el precio de pack sea correcto.
-        const effectivePackQty = Math.max(1, Number(cantidad_requerida ?? (body as any)?.pack_quantity ?? sourcePackQty ?? 1));
+        // -- 5.0b Validar GTIN y catálogo ANTES de fijar precio/atributos ------
+        const isPackOrBundle = effectivePackQty > 1 || sourceKitComponents.length > 1 || Boolean(is_kit) || Boolean(sourceData?.es_bundle);
+        const allowSourceCatalog = !empty_gtin_reason && body.catalog_listing !== false;
+        let effectiveCatalogProductId: string | null = catalog_product_id
+            || (allowSourceCatalog && !isPackOrBundle ? sourceData?.catalog_product_id : null)
+            || null;
+        let effectiveCatalogListing: boolean = !!(catalog_listing && !isPackOrBundle) || Boolean(effectiveCatalogProductId);
+
+        const normStr = (s: string | null | undefined) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const brandCompatible = (expected: string, candBrand: string) => {
+            const a = normStr(expected);
+            const b = normStr(candBrand);
+            if (!a || !b) return true;
+            return a === b || a.includes(b) || b.includes(a);
+        };
+        const tryAdjustCategoryForCatalogDomain = async (targetDomain: string, buyBoxCatId?: string | null): Promise<boolean> => {
+            if (category_id_override || (price_override != null && Number(price_override) > 0)) return false;
+            const candidateCatIds: string[] = [];
+            if (buyBoxCatId) candidateCatIds.push(String(buyBoxCatId));
+            try {
+                const domR = await fetch(`https://api.mercadolibre.com/domains/${encodeURIComponent(targetDomain)}/categories`);
+                if (domR.ok) {
+                    const domData = await domR.json();
+                    if (Array.isArray(domData)) {
+                        for (const c of domData) {
+                            if (c?.category_id && !candidateCatIds.includes(String(c.category_id))) {
+                                candidateCatIds.push(String(c.category_id));
+                            }
+                        }
+                    }
+                }
+            } catch { /* non-blocking */ }
+
+            for (const cid of candidateCatIds.slice(0, 3)) {
+                try {
+                    const cR = await fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(cid)}`);
+                    if (!cR.ok) continue;
+                    const cData = await cR.json();
+                    const cDom = cData.settings?.catalog_domain || cData.domain_id || null;
+                    if (cDom === targetDomain && cData.settings?.listing_allowed !== false) {
+                        const prevCat = category_id;
+                        category_id = cid;
+                        catDomainId = cDom;
+                        const pathArr: any[] = cData.path_from_root || [];
+                        const fromRoot = pathArr.map((p: any) => p.name).join(' / ');
+                        if (fromRoot) category_path = fromRoot;
+                        isAutomotiveCategory = pathArr.some((p: any) => p.id === 'MLM1747')
+                            || /^(MLM-)?(VEHICLE|CAR|AUTO|MOTORCYCLE)/i.test(String(catDomainId || ''));
+                        trace.paso_5_categoria = {
+                            ...trace.paso_5_categoria,
+                            category_id,
+                            category_path,
+                            domain_id: catDomainId,
+                            es_automotriz: isAutomotiveCategory,
+                            ajustada_por_catalogo: { de: prevCat, a: cid, domain_id: targetDomain },
+                        };
+                        return true;
+                    }
+                } catch { /* try next */ }
+            }
+            return false;
+        };
+
+        // Si el origen es pack/bundle o ya viene catalog_product_id/auto_search, validar coherencia GTIN/marca/dominio
+        if (isPackOrBundle && !catalog_product_id) {
+            effectiveCatalogProductId = null;
+            effectiveCatalogListing = false;
+            trace.paso_5_4_auto_catalog_search = { omitido: 'pack_o_bundle', pack_qty: effectivePackQty, componentes: sourceKitComponents.length };
+        } else if (allowSourceCatalog && (effectiveCatalogProductId || auto_search_catalog || (catalog_listing && !catalog_product_id))) {
+            const autoCatGtinParsed = normalizeGtins(_ovGtin || resolved.codigo_universal || '');
+            const expectedBrand = (_ovMarca || resolved.marca || '').trim();
+            if (autoCatGtinParsed.list.length === 1) {
+                const targetGtin = autoCatGtinParsed.list[0];
+                try {
+                    const catSearch = await (meli as any).searchCatalog(marketplace_id, targetGtin);
+                    const resultsList: any[] = Array.isArray(catSearch?.results) ? catSearch.results : [];
+                    const getAttrVal = (r: any, id: string) =>
+                        Array.isArray(r?.attributes) ? String(r.attributes.find((a: any) => a?.id === id)?.value_name ?? '') : '';
+                    const exactGtinMatches = resultsList.filter((r: any) =>
+                        Array.isArray(r?.attributes) && r.attributes.some((a: any) =>
+                            (a?.id === 'GTIN' || a?.id === 'EAN' || a?.id === 'UPC') &&
+                            String(a?.value_name ?? '').replace(/\D/g, '') === targetGtin,
+                        ),
+                    );
+                    let chosen: any = null;
+                    if (effectiveCatalogProductId) {
+                        chosen = resultsList.find((r: any) => String(r?.id) === String(effectiveCatalogProductId)) || null;
+                    } else if (exactGtinMatches.length >= 1) {
+                        chosen = exactGtinMatches.find((r: any) => brandCompatible(expectedBrand, getAttrVal(r, 'BRAND'))) || exactGtinMatches[0];
+                    } else if (resultsList.length === 1 && resultsList[0]?.id) {
+                        const r0 = resultsList[0];
+                        const r0Gtins = Array.isArray(r0.attributes)
+                            ? r0.attributes.filter((a: any) => a?.id === 'GTIN' || a?.id === 'EAN' || a?.id === 'UPC').map((a: any) => String(a?.value_name ?? '').replace(/\D/g, '')).filter(Boolean)
+                            : [];
+                        if ((r0Gtins.length === 0 || r0Gtins.includes(targetGtin)) && brandCompatible(expectedBrand, getAttrVal(r0, 'BRAND'))) {
+                            chosen = r0;
+                        }
+                    }
+
+                    if (chosen?.id) {
+                        const candDomain = chosen.domain_id || null;
+                        const candBrand = getAttrVal(chosen, 'BRAND');
+                        if (!brandCompatible(expectedBrand, candBrand)) {
+                            if (!catalog_product_id) {
+                                effectiveCatalogProductId = null;
+                                effectiveCatalogListing = false;
+                            }
+                            trace.paso_5_4_auto_catalog_search = {
+                                gtin: targetGtin,
+                                candidatos: resultsList.length,
+                                descartado_por_marca: { esperado: expectedBrand, catalogo: candBrand, id: chosen.id },
+                            };
+                        } else if (candDomain && catDomainId && candDomain !== catDomainId) {
+                            const adjusted = await tryAdjustCategoryForCatalogDomain(candDomain, chosen.buy_box_winner?.category_id);
+                            if (adjusted) {
+                                effectiveCatalogProductId = String(chosen.id);
+                                effectiveCatalogListing = true;
+                                trace.paso_5_4_auto_catalog_search = {
+                                    gtin: targetGtin,
+                                    candidatos: resultsList.length,
+                                    catalog_product_id: effectiveCatalogProductId,
+                                    categoria_ajustada_al_dominio: candDomain,
+                                };
+                            } else {
+                                if (!catalog_product_id) {
+                                    effectiveCatalogProductId = null;
+                                    effectiveCatalogListing = false;
+                                }
+                                trace.paso_5_4_auto_catalog_search = {
+                                    gtin: targetGtin,
+                                    candidatos: resultsList.length,
+                                    descartado_por_dominio: { candidate_id: chosen.id, catalog_domain: candDomain, item_domain: catDomainId },
+                                };
+                            }
+                        } else {
+                            effectiveCatalogProductId = String(chosen.id);
+                            effectiveCatalogListing = true;
+                            trace.paso_5_4_auto_catalog_search = {
+                                gtin: targetGtin,
+                                candidatos: resultsList.length,
+                                catalog_product_id: effectiveCatalogProductId,
+                            };
+                        }
+                    } else {
+                        trace.paso_5_4_auto_catalog_search = {
+                            gtin: targetGtin,
+                            candidatos: resultsList.length,
+                            catalog_product_id: effectiveCatalogProductId,
+                        };
+                    }
+                } catch (catErr: any) {
+                    trace.paso_5_4_auto_catalog_search = {
+                        gtin: targetGtin,
+                        error: catErr?.message || String(catErr),
+                    };
+                }
+            }
+        }
 
         // -- 5.1 Precio pre-publicación (Motor V2 orientado a proveedor) ---------
         // Usa la MISMA fórmula que post-publicación, resuelta antes de crear el item.
@@ -874,6 +1083,10 @@ export async function POST(req: NextRequest) {
                 pausada_automatica: wantsPaused,
                 nota: 'Origen en Mercado Envíos Full: stock de bodega MeLi no heredable a otra cuenta',
             };
+        } else if (resolvedArticuloId && !stockFailed && stock <= 0) {
+            stock = 0;
+            wantsZeroStock = true;
+            wantsPaused = true;
         } else if (!resolvedArticuloId && sourceData?.stock != null && Number(sourceData.stock) >= 0) {
             stock = Number(sourceData.stock);
             trace.paso_5_3_stock_source = { stock, nota: 'Stock copiado de la vidriera origen' };
@@ -884,51 +1097,6 @@ export async function POST(req: NextRequest) {
                 stock_cero: wantsZeroStock,
                 nota: 'MeLi exige >=1 al crear; se pausará inmediatamente tras publicar',
             };
-        }
-
-        // Enlace a catálogo efectivo (se resuelve aquí para incluir catalog_required en el paso 6)
-        const allowSourceCatalog = !empty_gtin_reason && body.catalog_listing !== false;
-        let effectiveCatalogProductId: string | null = catalog_product_id
-            || (allowSourceCatalog ? sourceData?.catalog_product_id : null)
-            || null;
-        let effectiveCatalogListing: boolean = !!(catalog_listing || effectiveCatalogProductId);
-
-        // -- 5.4 Auto-búsqueda de Catálogo MeLi por GTIN (cuando la fuente es solo tradicional o viene lote) --
-        if (allowSourceCatalog && !effectiveCatalogProductId && (auto_search_catalog || (catalog_listing && !catalog_product_id))) {
-            const autoCatGtinParsed = normalizeGtins(_ovGtin || resolved.codigo_universal || '');
-            if (autoCatGtinParsed.list.length === 1) {
-                const targetGtin = autoCatGtinParsed.list[0];
-                try {
-                    const catSearch = await (meli as any).searchCatalog(marketplace_id, targetGtin);
-                    const resultsList: any[] = Array.isArray(catSearch?.results) ? catSearch.results : [];
-                    let autoMatchedCatalogId: string | null = null;
-                    if (resultsList.length === 1 && resultsList[0]?.id) {
-                        autoMatchedCatalogId = String(resultsList[0].id);
-                    } else if (resultsList.length > 1) {
-                        const exact = resultsList.find((r: any) =>
-                            Array.isArray(r?.attributes) && r.attributes.some((a: any) =>
-                                (a?.id === 'GTIN' || a?.id === 'EAN' || a?.id === 'UPC') &&
-                                String(a?.value_name ?? '').replace(/\D/g, '') === targetGtin,
-                            ),
-                        );
-                        if (exact?.id) autoMatchedCatalogId = String(exact.id);
-                    }
-                    if (autoMatchedCatalogId) {
-                        effectiveCatalogProductId = autoMatchedCatalogId;
-                        effectiveCatalogListing = true;
-                    }
-                    trace.paso_5_4_auto_catalog_search = {
-                        gtin: targetGtin,
-                        candidatos: resultsList.length,
-                        catalog_product_id: autoMatchedCatalogId,
-                    };
-                } catch (catErr: any) {
-                    trace.paso_5_4_auto_catalog_search = {
-                        gtin: targetGtin,
-                        error: catErr?.message || String(catErr),
-                    };
-                }
-            }
         }
 
         // -- 6. Obtener atributos requeridos de la categoría -------------------
@@ -1066,6 +1234,7 @@ export async function POST(req: NextRequest) {
         // value_id/value_name. Se filtran atributos de sistema/obsoletos y los ya mapeados.
         if (sourceData?.attributes && Array.isArray(sourceData.attributes)) {
             const mappedIdsPreSource = new Set(attributes.map(a => a.id));
+            const catAttrMap = new Map<string, any>((attrInfo.raw || []).map((a: any) => [a.id, a]));
             const hiddenCatAttrIds = new Set(
                 (attrInfo.raw || []).filter((a: any) => a?.tags?.hidden).map((a: any) => a.id),
             );
@@ -1078,14 +1247,32 @@ export async function POST(req: NextRequest) {
                 'PRODUCT_FEATURES', 'SHIPMENT_PACKING',
                 'AGID', 'APGID', 'PRODUCT_DATA_SOURCE', 'MPN', 'EMPTY_GTIN_REASON', 'IS_KIT', 'CATALOG_TITLE',
             ]);
+            const normListVal = (s: string) => s.trim().toLowerCase();
             for (const sa of sourceData.attributes) {
                 if (!sa?.id || SKIP_SOURCE_ATTRS.has(sa.id) || hiddenCatAttrIds.has(sa.id)) continue;
                 if (empty_gtin_reason && (sa.id === 'GTIN' || sa.id === 'EAN' || sa.id === 'UPC')) continue;
                 if (effectiveFiscalData !== undefined && FISCAL_ATTR_IDS.has(sa.id)) continue;
                 if (mappedIdsPreSource.has(sa.id)) continue;
+                const catDef = catAttrMap.get(sa.id);
+                if (!catDef) continue;
+                let finalValueId = sa.value_id != null ? String(sa.value_id) : null;
+                let finalValueName = sa.value_name != null ? String(sa.value_name) : null;
+                if (catDef.value_type === 'list' && Array.isArray(catDef.values) && catDef.values.length > 0) {
+                    const byId = finalValueId ? catDef.values.find((v: any) => String(v.id) === finalValueId) : null;
+                    const byName = !byId && finalValueName ? catDef.values.find((v: any) => normListVal(String(v.name || '')) === normListVal(finalValueName!)) : null;
+                    if (byId) {
+                        finalValueId = String(byId.id);
+                    } else if (byName) {
+                        finalValueId = String(byName.id);
+                        finalValueName = String(byName.name);
+                    } else {
+                        continue;
+                    }
+                }
+                if (finalValueId == null && (finalValueName == null || !finalValueName.trim())) continue;
                 const out: any = { id: sa.id };
-                if (sa.value_id != null) out.value_id = String(sa.value_id);
-                if (sa.value_name != null) out.value_name = sa.value_name;
+                if (finalValueId != null) out.value_id = finalValueId;
+                if (finalValueName != null) out.value_name = finalValueName;
                 attributes.push(out);
                 mappedIdsPreSource.add(sa.id);
             }
@@ -1732,6 +1919,7 @@ export async function POST(req: NextRequest) {
         // creada + catalog_product_id. MeLi las relaciona nativamente (item_relations).
         let createdCatalog: any = null;
         let catalogOptinPendiente = false;
+        let optinPermanentError: string | null = null;
         if (effectiveCatalogListing && effectiveCatalogProductId) {
             try {
                 createdCatalog = await (meli as any).optinCatalogListing(marketplace_id, {
@@ -1746,15 +1934,28 @@ export async function POST(req: NextRequest) {
                     item_relations: createdCatalog.item_relations,
                 };
             } catch (optinErr: any) {
-                // Fail-safe: la tradicional ya existe en MeLi. Si el optin falla
-                // (típicamente "Item must be active to optin" por picture_download_pending),
-                // NO crasheamos: persistimos la tradicional y encolamos un reintento.
-                catalogOptinPendiente = true;
-                trace.paso_12b_catalogo = {
-                    error: optinErr?.message || String(optinErr),
-                    diferido: true,
-                    motivo: 'optin_catalog_fallido',
-                };
+                // Solo diferir optin si es estado transitorio recuperable (pausada por fotos o error 429/5xx).
+                // Rechazos definitivos 400 (catalog_product_id.invalid / domain mismatch) fallan el optin al instante.
+                const optMsg = String(optinErr?.message || optinErr || '');
+                const isTransientOptin =
+                    created.status === 'paused'
+                    || /must be active|picture_download_pending|429|5\d\d|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(optMsg);
+                if (isTransientOptin) {
+                    catalogOptinPendiente = true;
+                    trace.paso_12b_catalogo = {
+                        error: optMsg,
+                        diferido: true,
+                        motivo: 'optin_catalog_pendiente_transitorio',
+                    };
+                } else {
+                    catalogOptinPendiente = false;
+                    optinPermanentError = optMsg;
+                    trace.paso_12b_catalogo = {
+                        error: optMsg,
+                        diferido: false,
+                        motivo: 'optin_catalog_rechazado_definitivo',
+                    };
+                }
             }
         } else {
             trace.paso_12b_catalogo = { omitido: 'Sin catálogo' };
@@ -1986,14 +2187,23 @@ export async function POST(req: NextRequest) {
                 persistedIds.push(pubInserted.id);
                 if (resolvedArticuloId) {
                     const createdIsFulfillment = p.item?.raw?.shipping?.logistic_type === 'fulfillment';
-                    const { error: mapErr } = await supabaseAdmin
-                        .from('mapeo_publicacion_articulo')
-                        .upsert({
+                    const shouldSyncStock = p.es_fuente_stock && !createdIsFulfillment && !createdNewCatalogArticle;
+                    const mapRows = (!createdNewCatalogArticle && sourceKitComponents.length > 1)
+                        ? sourceKitComponents.map((c) => ({
+                            publicacion_id:     pubInserted.id,
+                            articulo_id:        c.articulo_id,
+                            cantidad_requerida: c.cantidad_requerida,
+                            sincronizar_stock:  shouldSyncStock,
+                        }))
+                        : [{
                             publicacion_id:     pubInserted.id,
                             articulo_id:        resolvedArticuloId,
                             cantidad_requerida: effectivePackQty,
-                            sincronizar_stock:  p.es_fuente_stock && !createdIsFulfillment && !createdNewCatalogArticle,
-                        }, { onConflict: 'publicacion_id,articulo_id' });
+                            sincronizar_stock:  shouldSyncStock,
+                        }];
+                    const { error: mapErr } = await supabaseAdmin
+                        .from('mapeo_publicacion_articulo')
+                        .upsert(mapRows, { onConflict: 'publicacion_id,articulo_id' });
                     if (mapErr) persistErrors.push(`mapeo ${p.item.item_id}: ${mapErr.message}`);
                 }
             } else if (pubErr) {
@@ -2127,6 +2337,8 @@ export async function POST(req: NextRequest) {
             ok: true,
             item_id:         created.item_id,
             item_id_catalogo: createdCatalog?.item_id ?? null,
+            optin_pendiente: catalogOptinPendiente,
+            optin_error:     optinPermanentError,
             user_product_id: created.user_product_id,
             permalink:       created.permalink,
             title:           created.title,

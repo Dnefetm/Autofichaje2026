@@ -237,21 +237,32 @@ export async function POST(req: NextRequest) {
                 warnings.push(`Publicación origen con ${variationsCount} variaciones: en modelo User Products se replicará la ficha base.`);
             }
 
-            // Stock Full / Buffer anti-sobreventa
+            // Stock Full / Buffer anti-sobreventa (evaluado en packs publicables)
             const isFull = p.logistic_type === 'fulfillment';
             const localStock = artId ? (invBySku.get(artId) ?? 0) : null;
-            const willPauseByFull = isFull && (!artId || (localStock ?? 0) <= 0);
+            const localPacks = localStock != null ? Math.floor(localStock / packQty) : null;
+            const willPauseByFull = isFull && (!artId || (localPacks ?? 0) <= 0);
             const willPauseByBuffer = Boolean(
                 policies.stock_buffer_two_accounts &&
-                localStock != null &&
-                localStock <= 1 &&
+                localPacks != null &&
+                localPacks <= 1 &&
                 policies.initial_state_policy === 'active',
             );
             if (isFull) {
                 warnings.push('Origen en Full: el stock de bodega MeLi NO se copia a otra cuenta.');
             }
             if (willPauseByBuffer) {
-                warnings.push('Buffer stock ≤ 1: nacerá pausada en stock 0 para proteger la cuenta principal.');
+                warnings.push(
+                    packQty > 1
+                        ? `Buffer stock ≤ 1 pack (${localPacks} packs de ${packQty} pzas): nacerá pausada en stock 0.`
+                        : 'Buffer stock ≤ 1: nacerá pausada en stock 0 para proteger la cuenta principal.',
+                );
+            } else if (!willPauseByFull && localPacks != null && localPacks <= 0) {
+                warnings.push(
+                    packQty > 1
+                        ? `Sin stock suficiente para pack de ${packQty} pzas (${localStock} pzas físicas = 0 packs): nacerá pausada en stock 0.`
+                        : 'Sin stock físico (0): nacerá pausada en stock 0.',
+                );
             }
 
             // Precio destino
