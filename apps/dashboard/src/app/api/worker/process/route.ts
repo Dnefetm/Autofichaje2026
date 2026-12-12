@@ -728,6 +728,53 @@ async function handleReplicateItem(
         publishBody.stock_override = 0;
     }
 
+    // Overrides explícitos aprobados por el operador + preservación exacta de SELLER_SKU origen
+    const overrides = (meta.overrides && typeof meta.overrides === 'object') ? meta.overrides : null;
+    const attrOverrides: Array<{ id: string; value_name?: string; value_id?: string }> = Array.isArray(overrides?.attribute_overrides)
+        ? overrides.attribute_overrides.map((a: any) => ({ ...a }))
+        : [];
+    const upsertOvAttr = (id: string, valueName: string) => {
+        const clean = String(valueName || '').trim();
+        if (!clean) return;
+        const idx = attrOverrides.findIndex(a => a.id === id);
+        if (idx !== -1) attrOverrides[idx] = { id, value_name: clean };
+        else attrOverrides.push({ id, value_name: clean });
+    };
+    if (overrides?.gtin != null && String(overrides.gtin).trim()) upsertOvAttr('GTIN', String(overrides.gtin));
+    if (overrides?.brand != null && String(overrides.brand).trim()) upsertOvAttr('BRAND', String(overrides.brand));
+    if (overrides?.model != null && String(overrides.model).trim()) upsertOvAttr('MODEL', String(overrides.model));
+    if (overrides?.seller_sku != null && String(overrides.seller_sku).trim()) {
+        upsertOvAttr('SELLER_SKU', String(overrides.seller_sku));
+    } else if (!attrOverrides.some(a => a.id === 'SELLER_SKU') && meta.seller_sku && !/^[0-9a-f]{8}$/i.test(String(meta.seller_sku).trim())) {
+        upsertOvAttr('SELLER_SKU', String(meta.seller_sku));
+    }
+    if (attrOverrides.length > 0) {
+        publishBody.attribute_overrides = attrOverrides;
+    }
+    if (Array.isArray(overrides?.pictures) && overrides.pictures.length > 0) {
+        publishBody.pictures = overrides.pictures;
+    }
+    if (overrides?.family_name && String(overrides.family_name).trim()) {
+        publishBody.family_name_override = String(overrides.family_name).trim().slice(0, 60);
+    }
+    if (overrides?.category_id && String(overrides.category_id).trim()) {
+        publishBody.category_id = String(overrides.category_id).trim();
+    }
+    if (overrides?.description != null && String(overrides.description).trim()) {
+        publishBody.description_override = String(overrides.description);
+    }
+    if (overrides?.empty_gtin_reason && String(overrides.empty_gtin_reason).trim()) {
+        publishBody.empty_gtin_reason = String(overrides.empty_gtin_reason).trim();
+    }
+    if (overrides?.is_kit === true) {
+        publishBody.is_kit = true;
+    }
+    if (overrides?.skip_catalog === true) {
+        publishBody.catalog_listing = false;
+        publishBody.auto_search_catalog = false;
+        delete publishBody.catalog_product_id;
+    }
+
     const invokePublish = async (): Promise<{ res: { status: number }; json: any }> => {
         try {
             const { POST: publishPost } = await import('@/app/api/publish/route');
@@ -880,6 +927,22 @@ async function handleReplicateItem(
     return { done: true };
 }
 
+async function handleSyncSellerSku(job: any, meli: MeliAdapter): Promise<void> {
+    const { marketplace_id, publicacion_id, external_item_id, seller_sku } = job.payload || {};
+    const cleanSku = String(seller_sku ?? '').trim();
+    if (!marketplace_id || !publicacion_id || !external_item_id || !cleanSku) {
+        throw new Error('sync_seller_sku requiere marketplace_id, publicacion_id, external_item_id y seller_sku');
+    }
+    await (meli as any).updateItem(marketplace_id, external_item_id, {
+        attributes: [{ id: 'SELLER_SKU', value_name: cleanSku }],
+    });
+    const { error: dbErr } = await supabaseAdmin
+        .from('publicaciones_externas')
+        .update({ seller_sku: cleanSku, actualizado_el: new Date().toISOString() })
+        .eq('id', publicacion_id);
+    if (dbErr) throw new Error(`Error actualizando seller_sku local: ${dbErr.message}`);
+}
+
 async function markReplicateItemFailedOnJobExhausted(job: any, errMsg: string): Promise<void> {
     if (job?.type === 'catalog_optin' && job?.payload?.item_id) {
         try {
@@ -978,6 +1041,9 @@ resume = await handleReplicateItem(job, meli);
 break;
 case 'catalog_optin':
 resume = await handleCatalogOptin(job, meli);
+break;
+case 'sync_seller_sku':
+await handleSyncSellerSku(job, meli);
 break;
 default:
 throw new Error(`Tipo de job no soportado: ${job.type}`);

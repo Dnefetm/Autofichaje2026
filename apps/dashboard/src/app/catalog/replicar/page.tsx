@@ -5,7 +5,8 @@ import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import {
     Copy, Search, RefreshCw, Activity, ArrowRight, CheckCircle2,
-    AlertCircle, ShieldAlert, Sparkles, Package, Layers, SlidersHorizontal, ExternalLink, X
+    AlertCircle, ShieldAlert, Sparkles, Package, Layers, SlidersHorizontal, ExternalLink, X,
+    Wrench, PauseCircle, RotateCcw
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { Page } from '@/components/ui/Page';
@@ -20,6 +21,7 @@ import {
     ReplicationPolicies,
 } from '@/lib/replication-batch';
 import { BatchMonitorDrawer } from './batch-monitor-drawer';
+import { ItemReviewModal } from './item-review-modal';
 
 interface Account {
     id: string;
@@ -49,9 +51,15 @@ function ReplicarContent() {
     const [categoryId, setCategoryId] = useState('');
     const [catalogFilter, setCatalogFilter] = useState('all');
     const [mappedFilter, setMappedFilter] = useState<'mapped' | 'unmapped'>('mapped');
+    const [errorFilter, setErrorFilter] = useState<'clean' | 'failed' | 'excluded' | 'all'>('clean');
     const [stockFilter, setStockFilter] = useState('all');
     const [facets, setFacets] = useState<{ brands: string[]; categories: string[] }>({ brands: [], categories: [] });
     const [tabCounts, setTabCounts] = useState<{ mapped: number; unmapped: number }>({ mapped: 0, unmapped: 0 });
+    const [statusCounts, setStatusCounts] = useState<{ clean: number; failed: number; excluded: number }>({ clean: 0, failed: 0, excluded: 0 });
+
+    // Modal Revisar / Corregir + acción Posponer/Restaurar
+    const [reviewPubId, setReviewPubId] = useState<string | null>(null);
+    const [excludingIds, setExcludingIds] = useState(false);
 
     // Datos y paginación
     const [items, setItems] = useState<any[]>([]);
@@ -139,6 +147,7 @@ function ReplicarContent() {
                 if (categoryId) qs.set('category_id', categoryId);
                 if (catalogFilter !== 'all') qs.set('catalog_filter', catalogFilter);
                 qs.set('mapped_filter', mappedFilter);
+                qs.set('error_filter', errorFilter);
                 if (stockFilter !== 'all') qs.set('stock_filter', stockFilter);
             }
             const res = await fetch(`/api/catalog/replicar/candidates?${qs.toString()}`);
@@ -148,6 +157,7 @@ function ReplicarContent() {
             setItems(rows);
             setTotalCount(Number(data.total_count || rows.length));
             if (data.tab_counts) setTabCounts(data.tab_counts);
+            if (data.status_counts) setStatusCounts(data.status_counts);
 
             // Si entramos en modo directo (?ids=...), priorizar y preseleccionar mapeadas sin mezclar
             if (directIds.length > 0 && selectedMap.size === 0 && rows.length > 0) {
@@ -173,7 +183,42 @@ function ReplicarContent() {
 
     useEffect(() => {
         loadCandidates(page);
-    }, [sourceId, targetId, page, debouncedSearch, brand, categoryId, catalogFilter, mappedFilter, stockFilter, directIds]);
+    }, [sourceId, targetId, page, debouncedSearch, brand, categoryId, catalogFilter, mappedFilter, errorFilter, stockFilter, directIds]);
+
+    async function setExcludedState(pubIds: string[], excluded: boolean, reason?: string) {
+        if (!targetId || pubIds.length === 0) return;
+        setExcludingIds(true);
+        try {
+            const res = await fetch('/api/catalog/replicar/item-state', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'set_excluded',
+                    target_marketplace_id: targetId,
+                    publicacion_ids: pubIds,
+                    excluded,
+                    ...(reason ? { reason } : {}),
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data?.ok) throw new Error(data?.error || 'Error actualizando estado');
+            toast.success(
+                excluded
+                    ? `${pubIds.length} publicación(es) movida(s) a Pospuestas`
+                    : `${pubIds.length} publicación(es) restaurada(s) a pendientes`,
+            );
+            setSelectedMap(prev => {
+                const next = new Map(prev);
+                for (const id of pubIds) next.delete(id);
+                return next;
+            });
+            await loadCandidates(page);
+        } catch (err: any) {
+            toast.error(err?.message || 'Error actualizando estado');
+        } finally {
+            setExcludingIds(false);
+        }
+    }
 
     function swapAccounts() {
         if (!sourceId || !targetId) return;
@@ -582,6 +627,38 @@ function ReplicarContent() {
                                 </div>
                             )}
 
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                <span className="text-[10px] font-bold uppercase text-[var(--text-faint)] mr-1">Estado:</span>
+                                {([
+                                    { id: 'clean', label: `Sin errores previos (${statusCounts.clean})` },
+                                    { id: 'failed', label: `Con error previo (${statusCounts.failed})` },
+                                    { id: 'excluded', label: `Pospuestas (${statusCounts.excluded})` },
+                                    { id: 'all', label: 'Todas' },
+                                ] as const).map(opt => (
+                                    <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => {
+                                            setErrorFilter(opt.id);
+                                            setSelectedMap(new Map());
+                                            setPage(0);
+                                        }}
+                                        className={cn(
+                                            'px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-all',
+                                            errorFilter === opt.id
+                                                ? (opt.id === 'failed'
+                                                    ? 'bg-[var(--err)]/15 text-[var(--err)] border-[var(--err)]/40'
+                                                    : opt.id === 'excluded'
+                                                        ? 'bg-[var(--warn)]/15 text-[var(--warn)] border-[var(--warn)]/40'
+                                                        : 'bg-[var(--accent)]/15 text-[var(--accent)] border-[var(--accent)]/40')
+                                                : 'bg-[var(--surface)] text-[var(--text-muted)] border-[var(--border)] hover:bg-[var(--surface-2)]',
+                                        )}
+                                    >
+                                        {opt.label}
+                                    </button>
+                                ))}
+                            </div>
+
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
                                 <div className="relative lg:col-span-2">
                                     <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]" />
@@ -647,13 +724,24 @@ function ReplicarContent() {
                             Seleccionar bloque (hasta {MAX_BATCH})
                         </button>
                         {selectedMap.size > 0 && (
-                            <button
-                                type="button"
-                                onClick={() => setSelectedMap(new Map())}
-                                className="px-2.5 py-1 rounded border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--err)]"
-                            >
-                                Limpiar selección
-                            </button>
+                            <>
+                                <button
+                                    type="button"
+                                    disabled={excludingIds}
+                                    onClick={() => setExcludedState(Array.from(selectedMap.keys()), errorFilter !== 'excluded')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--warn)] hover:bg-[var(--warn)]/10 font-semibold disabled:opacity-50"
+                                >
+                                    {errorFilter === 'excluded' ? <RotateCcw className="w-3 h-3" /> : <PauseCircle className="w-3 h-3" />}
+                                    {errorFilter === 'excluded' ? `Restaurar (${selectedMap.size})` : `Posponer (${selectedMap.size})`}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedMap(new Map())}
+                                    className="px-2.5 py-1 rounded border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--err)]"
+                                >
+                                    Limpiar selección
+                                </button>
+                            </>
                         )}
                     </div>
 
@@ -745,6 +833,38 @@ function ReplicarContent() {
                                                                         +{it.variations_count} var.
                                                                     </span>
                                                                 )}
+                                                                {it.has_overrides && (
+                                                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--info)]/15 text-[var(--info)] font-bold">
+                                                                        Ajustes guardados
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            {it.last_error_status && (
+                                                                <p className="mt-1 text-[10px] text-[var(--err)] bg-[var(--err)]/10 border border-[var(--err)]/25 rounded px-1.5 py-0.5 line-clamp-2">
+                                                                    <strong>Error ({it.last_error_code || it.last_error_status}):</strong> {it.last_error_message}
+                                                                </p>
+                                                            )}
+                                                            {it.is_excluded && it.exclude_reason && (
+                                                                <p className="mt-1 text-[10px] text-[var(--warn)]">
+                                                                    Pospuesta: {it.exclude_reason}
+                                                                </p>
+                                                            )}
+                                                            <div className="flex flex-wrap gap-1.5 mt-1.5" onClick={e => e.stopPropagation()}>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setReviewPubId(it.publicacion_id)}
+                                                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--accent)] text-[10px] font-bold text-[var(--text)]"
+                                                                >
+                                                                    <Wrench className="w-2.5 h-2.5 text-[var(--accent)]" /> Revisar / Corregir
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={excludingIds}
+                                                                    onClick={() => setExcludedState([it.publicacion_id], !it.is_excluded, it.last_error_code || undefined)}
+                                                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[10px] font-semibold text-[var(--text-muted)]"
+                                                                >
+                                                                    {it.is_excluded ? <><RotateCcw className="w-2.5 h-2.5" /> Restaurar</> : <><PauseCircle className="w-2.5 h-2.5" /> Posponer</>}
+                                                                </button>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -896,6 +1016,9 @@ function ReplicarContent() {
                                                             <td className="px-3 py-2 align-top max-w-xs">
                                                                 <p className="font-mono text-[10px] text-[var(--text-faint)]">{it.external_item_id} · {it.brand || '—'}</p>
                                                                 <p className="font-semibold text-[var(--text)] line-clamp-2">{it.titulo}</p>
+                                                                <p className="font-mono text-[10px] text-[var(--text-muted)] mt-0.5">
+                                                                    SKU: {it.source_sku || '—'} → <strong className={it.source_sku && it.effective_sku && it.source_sku !== it.effective_sku ? 'text-[var(--warn)]' : 'text-[var(--ok)]'}>{it.effective_sku || '—'}</strong>
+                                                                </p>
                                                             </td>
                                                             <td className="px-3 py-2 align-top">
                                                                 <p className="font-mono text-[10px]">
@@ -920,6 +1043,15 @@ function ReplicarContent() {
                                                                         <ShieldAlert className="w-3 h-3 shrink-0 mt-0.5" /> {b}
                                                                     </p>
                                                                 ))}
+                                                                {isBlocker && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setReviewPubId(it.publicacion_id)}
+                                                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--accent)]/40 bg-[var(--accent)]/10 text-[var(--accent)] text-[10px] font-bold hover:brightness-110"
+                                                                    >
+                                                                        <Wrench className="w-2.5 h-2.5" /> Revisar / Corregir ahora
+                                                                    </button>
+                                                                )}
                                                                 {it.warnings.map((w, wi) => (
                                                                     <p key={wi} className="text-[10px] text-[var(--warn)] flex items-start gap-1">
                                                                         <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" /> {w}
@@ -953,11 +1085,25 @@ function ReplicarContent() {
                             )}
                         </div>
 
-                        <div className="px-5 py-3.5 border-t border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between gap-3">
+                        <div className="px-5 py-3.5 border-t border-[var(--border)] bg-[var(--surface-2)] flex flex-wrap items-center justify-between gap-3">
                             <span className="text-xs text-[var(--text-muted)]">
                                 Se encolarán <strong>{preflightCheckedIds.size}</strong> publicación(es) hacia la cuenta destino.
                             </span>
-                            <div className="flex gap-2">
+                            <div className="flex flex-wrap gap-2">
+                                {preflightResult && preflightResult.summary.blocked > 0 && (
+                                    <Btn
+                                        variant="ghost"
+                                        disabled={excludingIds}
+                                        onClick={async () => {
+                                            const blockedIds = preflightResult.items.filter(i => i.status === 'blocker').map(i => i.publicacion_id);
+                                            await setExcludedState(blockedIds, true, 'Bloqueada en pre-vuelo');
+                                            setPreflightOpen(false);
+                                        }}
+                                        icon={<PauseCircle className="w-4 h-4 text-[var(--warn)]" />}
+                                    >
+                                        Posponer bloqueadas ({preflightResult.summary.blocked})
+                                    </Btn>
+                                )}
                                 <Btn variant="ghost" onClick={() => setPreflightOpen(false)}>Cancelar</Btn>
                                 <Btn
                                     onClick={confirmAndStartBatch}
@@ -979,6 +1125,17 @@ function ReplicarContent() {
                 activeBatchId={activeBatchId}
                 onSelectBatchId={setActiveBatchId}
                 accounts={accounts}
+            />
+
+            <ItemReviewModal
+                open={Boolean(reviewPubId)}
+                onClose={() => setReviewPubId(null)}
+                sourcePublicacionId={reviewPubId}
+                targetMarketplaceId={targetId}
+                onSaved={() => {
+                    loadCandidates(page);
+                    if (preflightOpen) runPreflight();
+                }}
             />
         </div>
     );

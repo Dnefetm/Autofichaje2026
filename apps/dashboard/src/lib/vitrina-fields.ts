@@ -201,8 +201,13 @@ export const VITRINA_FIELDS: EditableField[] = [
         writeKind: 'sku',
         dbColumns: ['seller_custom_field', 'seller_sku'],
         canEdit: () => yes,
-        getValue: (ctx) => ctx.item.seller_custom_field ?? '',
-        toMeliPatch: (value) => ({ seller_custom_field: String(value).trim() }),
+        getValue: (ctx) => attrName(ctx, 'SELLER_SKU') || ctx.item.seller_custom_field || '',
+        toMeliPatch: (value, ctx) => {
+            const cleaned = String(value ?? '').trim();
+            return ctx.isUP
+                ? { attributes: [{ id: 'SELLER_SKU', value_name: cleaned }] }
+                : { seller_custom_field: cleaned, attributes: [{ id: 'SELLER_SKU', value_name: cleaned }] };
+        },
     },
     {
         id: 'gtin',

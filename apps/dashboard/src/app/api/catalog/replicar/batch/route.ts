@@ -61,8 +61,8 @@ export async function POST(req: NextRequest) {
 
         const policies = normalizeReplicationPolicies(body?.policies);
 
-        // 1. Cargar datos base de las publicaciones origen + mapeos + hijos catálogo
-        const [{ data: pubs, error: pubErr }, { data: maps }] = await Promise.all([
+        // 1. Cargar datos base de las publicaciones origen + mapeos + overrides guardados
+        const [{ data: pubs, error: pubErr }, { data: maps }, { data: stateRows }] = await Promise.all([
             supabaseAdmin
                 .from('publicaciones_externas')
                 .select(`
@@ -75,10 +75,22 @@ export async function POST(req: NextRequest) {
                 .from('mapeo_publicacion_articulo')
                 .select('publicacion_id, articulo_id, cantidad_requerida, articulos(codigo_universal)')
                 .in('publicacion_id', pubIds),
+            supabaseAdmin
+                .from('replication_item_state')
+                .select('source_publicacion_id, overrides_json')
+                .eq('target_marketplace_id', targetId)
+                .in('source_publicacion_id', pubIds),
         ]);
 
         if (pubErr || !pubs?.length) {
             return NextResponse.json({ ok: false, error: pubErr?.message || 'No se encontraron publicaciones origen' }, { status: 404 });
+        }
+
+        const overridesByPub = new Map<string, any>();
+        for (const s of stateRows || []) {
+            if (s.overrides_json && typeof s.overrides_json === 'object' && !Array.isArray(s.overrides_json) && Object.keys(s.overrides_json).length > 0) {
+                overridesByPub.set(s.source_publicacion_id, s.overrides_json);
+            }
         }
 
         const mapByPub = new Map<string, any>();
@@ -133,9 +145,13 @@ export async function POST(req: NextRequest) {
             seenKeys.add(key);
 
             const art = m?.articulos ? (Array.isArray(m.articulos) ? m.articulos[0] : m.articulos) : null;
+            const ov = overridesByPub.get(p.id) || null;
             const rawSku = String(p.seller_custom_field || p.seller_sku || '').trim();
             const cleanSku = rawSku && !/^[0-9a-f]{8}$/i.test(rawSku) ? rawSku : null;
-            const effectiveGtin = String(p.gtin || p.ean || art?.codigo_universal || '').trim() || null;
+            const effectiveSellerSku = (ov?.seller_sku && String(ov.seller_sku).trim()) || cleanSku;
+            const effectiveGtin = ov?.empty_gtin_reason
+                ? null
+                : ((ov?.gtin && String(ov.gtin).trim()) || String(p.gtin || p.ean || art?.codigo_universal || '').trim() || null);
 
             prepared.push({
                 pub: p,
@@ -147,10 +163,11 @@ export async function POST(req: NextRequest) {
                     free_shipping: Boolean(p.free_shipping),
                     source_price: p.precio_venta != null ? Number(p.precio_venta) : null,
                     logistic_type: p.logistic_type ?? null,
-                    seller_sku: cleanSku,
+                    seller_sku: effectiveSellerSku,
                     gtin: effectiveGtin,
-                    effective_catalog_product_id: p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null,
+                    effective_catalog_product_id: ov?.skip_catalog ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null),
                     force_duplicate: forceDuplicateIds.has(p.id),
+                    ...(ov ? { overrides: ov } : {}),
                 },
             });
         }

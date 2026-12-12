@@ -23,6 +23,7 @@ export async function GET(req: NextRequest) {
         const catalogFilter = sp.get('catalog_filter')?.trim() || 'all';
         const mappedFilter = sp.get('mapped_filter')?.trim() || 'mapped';
         const stockFilter = sp.get('stock_filter')?.trim() || 'all';
+        const errorFilter = sp.get('error_filter')?.trim() || 'clean';
         const limit = Math.min(Math.max(parseInt(sp.get('limit') || '50', 10) || 50, 1), 100);
         const offset = Math.max(parseInt(sp.get('offset') || '0', 10) || 0, 0);
         const includeFacets = sp.get('include_facets') === '1';
@@ -193,33 +194,46 @@ export async function GET(req: NextRequest) {
         }
 
         const oppositeFilter = mappedFilter === 'mapped' ? 'unmapped' : (mappedFilter === 'unmapped' ? 'mapped' : null);
-        const [{ data: rpcData, error: rpcErr }, oppositeRes] = await Promise.all([
+        const commonParams = {
+            p_source_marketplace_id: sourceId,
+            p_target_marketplace_id: targetId,
+            p_search: search,
+            p_brand: brand,
+            p_category_id: categoryId,
+            p_catalog_filter: catalogFilter,
+            p_stock_filter: stockFilter,
+        };
+        const fetchErrorBucketCount = (ef: string) =>
+            ef === errorFilter
+                ? Promise.resolve({ data: null as any, error: null })
+                : supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
+                    ...commonParams,
+                    p_mapped_filter: mappedFilter,
+                    p_error_filter: ef,
+                    p_limit: 1,
+                    p_offset: 0,
+                });
+
+        const [{ data: rpcData, error: rpcErr }, oppositeRes, cleanRes, failedRes, excludedRes] = await Promise.all([
             supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
-                p_source_marketplace_id: sourceId,
-                p_target_marketplace_id: targetId,
-                p_search: search,
-                p_brand: brand,
-                p_category_id: categoryId,
-                p_catalog_filter: catalogFilter,
+                ...commonParams,
                 p_mapped_filter: mappedFilter,
-                p_stock_filter: stockFilter,
+                p_error_filter: errorFilter,
                 p_limit: limit,
                 p_offset: offset,
             }),
             oppositeFilter
                 ? supabaseAdmin.rpc('fn_publicaciones_pendientes_replicar', {
-                    p_source_marketplace_id: sourceId,
-                    p_target_marketplace_id: targetId,
-                    p_search: search,
-                    p_brand: brand,
-                    p_category_id: categoryId,
-                    p_catalog_filter: catalogFilter,
+                    ...commonParams,
                     p_mapped_filter: oppositeFilter,
-                    p_stock_filter: stockFilter,
+                    p_error_filter: errorFilter === 'excluded' ? 'clean' : errorFilter,
                     p_limit: 1,
                     p_offset: 0,
                 })
                 : Promise.resolve({ data: null as any, error: null }),
+            fetchErrorBucketCount('clean'),
+            fetchErrorBucketCount('failed'),
+            fetchErrorBucketCount('excluded'),
         ]);
 
         if (rpcErr) {
@@ -235,12 +249,23 @@ export async function GET(req: NextRequest) {
                 ? { mapped: totalCount, unmapped: oppositeCount }
                 : { mapped: oppositeCount, unmapped: totalCount })
             : undefined;
+        const countOf = (ef: string, res: any) => {
+            if (ef === errorFilter) return totalCount;
+            const rows = Array.isArray(res?.data) ? res.data : [];
+            return rows.length > 0 ? Number(rows[0].total_count || 0) : 0;
+        };
+        const statusCounts = {
+            clean: countOf('clean', cleanRes),
+            failed: countOf('failed', failedRes),
+            excluded: countOf('excluded', excludedRes),
+        };
 
         return NextResponse.json({
             ok: true,
             mode: 'discovery',
             items,
             total_count: totalCount,
+            status_counts: statusCounts,
             ...(tabCounts ? { tab_counts: tabCounts } : {}),
             ...(facets ? { facets } : {}),
         });

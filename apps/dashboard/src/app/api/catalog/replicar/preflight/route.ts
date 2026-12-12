@@ -55,7 +55,7 @@ export async function POST(req: NextRequest) {
         const policies = normalizeReplicationPolicies(body?.policies);
 
         // 1. Carga agrupada en BD (0 N+1)
-        const [{ data: pubs, error: pubErr }, { data: maps }] = await Promise.all([
+        const [{ data: pubs, error: pubErr }, { data: maps }, { data: stateRows }] = await Promise.all([
             supabaseAdmin
                 .from('publicaciones_externas')
                 .select(`
@@ -69,6 +69,11 @@ export async function POST(req: NextRequest) {
                 .from('mapeo_publicacion_articulo')
                 .select('publicacion_id, articulo_id, cantidad_requerida, articulos(articulo_id, nombre, marca, modelo, codigo_universal, codigo_sat, imagenes)')
                 .in('publicacion_id', pubIds),
+            supabaseAdmin
+                .from('replication_item_state')
+                .select('source_publicacion_id, overrides_json, excluded')
+                .eq('target_marketplace_id', targetId)
+                .in('source_publicacion_id', pubIds),
         ]);
 
         if (pubErr) {
@@ -77,6 +82,13 @@ export async function POST(req: NextRequest) {
 
         const pubRows = pubs || [];
         const mapByPub = new Map<string, any>();
+        const stateByPub = new Map<string, any>(
+            (stateRows || []).map((r: any) => [r.source_publicacion_id, r]),
+        );
+        const getOverrides = (pubId: string) => {
+            const raw = stateByPub.get(pubId)?.overrides_json;
+            return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        };
         const artIds: string[] = [];
         for (const m of maps || []) {
             if (!mapByPub.has(m.publicacion_id)) mapByPub.set(m.publicacion_id, m);
@@ -127,7 +139,9 @@ export async function POST(req: NextRequest) {
         }
 
         // 2. Deduplicar consultas de atributos/GTIN condicional por (category_id) y (category_id + brand)
-        const uniqueCats = Array.from(new Set(pubRows.map((p: any) => p.category_id).filter(Boolean) as string[]));
+        const uniqueCats = Array.from(new Set(
+            pubRows.map((p: any) => String(getOverrides(p.id).category_id || p.category_id || '').trim()).filter(Boolean),
+        ));
         const baseCapsByCat = new Map<string, ReturnType<typeof extractGtinCaps>>();
         await runPool(uniqueCats, 6, async (catId) => {
             try {
@@ -143,12 +157,14 @@ export async function POST(req: NextRequest) {
 
         const catBrandPairs = Array.from(new Set(
             pubRows
-                .filter((p: any) => p.category_id)
+                .filter((p: any) => Boolean(getOverrides(p.id).category_id || p.category_id))
                 .map((p: any) => {
+                    const ov = getOverrides(p.id);
                     const m = mapByPub.get(p.id);
                     const art = m?.articulos ? (Array.isArray(m.articulos) ? m.articulos[0] : m.articulos) : null;
-                    const brand = String(p.brand || art?.marca || '').trim();
-                    return `${p.category_id}||${brand}||${p.listing_type_id || 'gold_special'}`;
+                    const brand = String(ov.brand || p.brand || art?.marca || '').trim();
+                    const catId = String(ov.category_id || p.category_id || '').trim();
+                    return `${catId}||${brand}||${p.listing_type_id || 'gold_special'}`;
                 }),
         ));
         const mergedCapsByPair = new Map<string, ReturnType<typeof mergeConditionalGtinCaps>>();
@@ -170,22 +186,34 @@ export async function POST(req: NextRequest) {
 
         // 3. Evaluar cada fila en paralelo controlado
         const preflightItems: PreflightItem[] = await runPool(pubRows, 10, async (p: any) => {
+            const ov = getOverrides(p.id);
+            const hasOverrides = Object.keys(ov).length > 0;
             const m = mapByPub.get(p.id);
             const art = m?.articulos ? (Array.isArray(m.articulos) ? m.articulos[0] : m.articulos) : null;
             const artId: string | null = m?.articulo_id ?? null;
             const packQty = Math.max(1, Number(m?.cantidad_requerida || 1));
 
-            const rawSku = String(p.seller_custom_field || p.seller_sku || art?.modelo || '').trim();
-            const effectiveSku = rawSku && !/^[0-9a-f]{8}$/i.test(rawSku) ? rawSku : null;
-            const rawGtin = String(p.gtin || p.ean || art?.codigo_universal || '').trim();
+            const rawSourceSku = String(p.seller_custom_field || p.seller_sku || '').trim();
+            const sourceSku = rawSourceSku && !/^[0-9a-f]{8}$/i.test(rawSourceSku) ? rawSourceSku : null;
+            const ovSku = ov.seller_sku != null ? String(ov.seller_sku).trim() : '';
+            const rawEffectiveSku = ovSku || sourceSku || String(art?.modelo || '').trim();
+            const effectiveSku = rawEffectiveSku && !/^[0-9a-f]{8}$/i.test(rawEffectiveSku) ? rawEffectiveSku : null;
+
+            const ovGtin = ov.gtin != null ? String(ov.gtin).trim() : '';
+            const hasEmptyReasonOverride = Boolean(ov.empty_gtin_reason && String(ov.empty_gtin_reason).trim());
+            const rawGtin = hasEmptyReasonOverride ? '' : (ovGtin || String(p.gtin || p.ean || art?.codigo_universal || '').trim());
             const parsedGtin = normalizeGtins(rawGtin);
             const effectiveGtin = parsedGtin.joined || null;
-            const effectiveCatalogId = p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null;
+            const effectiveCatId = String(ov.category_id || p.category_id || '').trim() || null;
+            const effectiveCatalogId = ov.skip_catalog ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null);
             const variationsCount = varCountByItem.get(p.external_item_id) || 0;
-            const brand = String(p.brand || art?.marca || '').trim() || null;
+            const brand = String(ov.brand || p.brand || art?.marca || '').trim() || null;
 
             const warnings: string[] = [];
             const blockers: string[] = [];
+            if (hasOverrides) {
+                warnings.push('Tiene ajustes aprobados solo para replicación.');
+            }
 
             // Duplicado en destino
             const dupMap = await checkPublishDuplicates(supabaseAdmin, {
@@ -203,33 +231,40 @@ export async function POST(req: NextRequest) {
                 warnings.push(dup.summary);
             }
 
-            // GTIN condicional
+            // GTIN condicional (estricto: nunca ignora texto inválido sin aprobación explícita)
             let gtinStatus: PreflightItem['gtin_status'] = 'ok';
             let gtinNote: string | null = null;
-            if (parsedGtin.invalid.length > 0 && parsedGtin.list.length === 0) {
+            if (!hasEmptyReasonOverride && parsedGtin.invalid.length > 0) {
                 gtinStatus = 'invalid';
-                gtinNote = `GTIN inválido en origen/artículo: ${parsedGtin.invalid.join(', ')}`;
+                gtinNote = parsedGtin.list.length > 0
+                    ? `GTIN con texto inválido (${parsedGtin.invalid.join(', ')}). Códigos detectados: ${parsedGtin.list.join(', ')}. Revísalo y apruébalo en "Revisar / Corregir".`
+                    : `GTIN inválido en origen/artículo: ${parsedGtin.invalid.join(', ')}`;
                 blockers.push(gtinNote);
             } else if (!effectiveGtin) {
-                const pairKey = `${p.category_id || ''}||${brand || ''}||${p.listing_type_id || 'gold_special'}`;
+                const pairKey = `${effectiveCatId || ''}||${brand || ''}||${p.listing_type_id || 'gold_special'}`;
                 const caps = mergedCapsByPair.get(pairKey);
                 if (caps && !caps.allows_empty_gtin) {
                     gtinStatus = 'missing_required_for_brand';
                     gtinNote = caps.gtin_required_for_brand
-                        ? `MeLi exige GTIN obligatorio para marca "${brand || 'desconocida'}" en ${p.category_id}`
-                        : `Categoría ${p.category_id} exige GTIN obligatorio (no admite Sin GTIN)`;
+                        ? `MeLi exige GTIN obligatorio para marca "${brand || 'desconocida'}" en ${effectiveCatId}`
+                        : `Categoría ${effectiveCatId} exige GTIN obligatorio (no admite Sin GTIN)`;
                     blockers.push(gtinNote);
                 } else {
                     gtinStatus = 'missing_optional';
-                    gtinNote = 'Sin GTIN registrado; se intentará como Sin GTIN / Kit si la categoría lo permite.';
+                    gtinNote = hasEmptyReasonOverride
+                        ? `Sin GTIN aprobado (${ov.empty_gtin_reason})`
+                        : 'Sin GTIN registrado; se intentará como Sin GTIN / Kit si la categoría lo permite.';
                     warnings.push(gtinNote);
                 }
-            } else if (!p.gtin && art?.codigo_universal) {
+            } else if (!p.gtin && art?.codigo_universal && !ovGtin) {
                 gtinNote = `GTIN rescatado de Catálogo Maestro (${effectiveGtin})`;
             }
 
             // Imágenes y variaciones
-            const hasPics = Boolean(p.url_imagen) || (Number(p.pictures_count || 0) > 0) || (Array.isArray(art?.imagenes) && art.imagenes.length > 0);
+            const hasPics = (Array.isArray(ov.pictures) && ov.pictures.length > 0)
+                || Boolean(p.url_imagen)
+                || (Number(p.pictures_count || 0) > 0)
+                || (Array.isArray(art?.imagenes) && art.imagenes.length > 0);
             if (!hasPics) {
                 blockers.push('Sin imágenes registradas para publicar');
             }
@@ -294,16 +329,18 @@ export async function POST(req: NextRequest) {
             return {
                 publicacion_id: p.id,
                 external_item_id: p.external_item_id,
-                titulo: p.titulo,
-                url_imagen: p.url_imagen ?? null,
+                titulo: String(ov.family_name || p.titulo || ''),
+                url_imagen: (Array.isArray(ov.pictures) && ov.pictures[0]) || p.url_imagen || null,
                 brand,
-                category_id: p.category_id ?? null,
+                category_id: effectiveCatId,
                 listing_type_id: p.listing_type_id ?? 'gold_special',
                 logistic_type: p.logistic_type ?? null,
                 articulo_id: artId,
                 cantidad_requerida: packQty,
+                source_sku: sourceSku,
                 effective_sku: effectiveSku,
                 effective_gtin: effectiveGtin,
+                has_overrides: hasOverrides,
                 effective_catalog_product_id: effectiveCatalogId,
                 variations_count: variationsCount,
                 source_price: sourcePrice,

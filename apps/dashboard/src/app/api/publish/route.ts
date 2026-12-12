@@ -312,6 +312,7 @@ export async function POST(req: NextRequest) {
                     currency:           sourceItem.currency_id ?? null,
                     stock:              sourceItem.available_quantity ?? null,
                     listing_type_id:    sourceItem.listing_type_id ?? null,
+                    seller_sku:         attrVal('SELLER_SKU') || sourceItem.seller_custom_field || null,
                     seller_custom_field: sourceItem.seller_custom_field ?? null,
                     shipping:           sourceItem.shipping ?? null,
                     sale_terms:         sourceItem.sale_terms ?? null,
@@ -626,7 +627,7 @@ export async function POST(req: NextRequest) {
             empty_gtin_reason ? '' : (_ovGtin || resolved.codigo_universal || ''),
         );
         const reqPackQty = Math.max(1, Number(cantidad_requerida ?? (body as any)?.pack_quantity ?? sourcePackQty ?? 1));
-        const checkSkuRaw = (_ovSku || manual_product?.sku || sourceData?.seller_custom_field || resolved.modelo || '').trim();
+        const checkSkuRaw = (_ovSku || manual_product?.sku || sourceData?.seller_sku || sourceData?.seller_custom_field || resolved.modelo || '').trim();
 
         const dupByAccountMap = await checkPublishDuplicates(supabaseAdmin, {
             marketplace_ids: targetAccountsForDupCheck,
@@ -717,17 +718,28 @@ export async function POST(req: NextRequest) {
             priceSource = 'source_vidriera';
         }
 
-        // -- 3.1 Resolver SKU efectivo: marketplace_prices.sku_tienda > manual/override > articulos.modelo --
+        // -- 3.1 Resolver SKU efectivo
+        // En copia desde vidriera: override > SKU real origen (SELLER_SKU / seller_custom_field) > sku_tienda > modelo.
+        // En publicación normal: sku_tienda > override > manual > modelo.
         // Guard anti-basura: descartar si es exactamente 8 chars hex (prefijo UUID legacy).
-        const _raw_sku = precio_data?.sku_tienda || _ovSku || manual_product?.sku || sourceData?.seller_custom_field || resolved.modelo || null;
+        const _raw_sku = sourceData
+            ? (_ovSku || manual_product?.sku || sourceData.seller_sku || sourceData.seller_custom_field || precio_data?.sku_tienda || resolved.modelo || null)
+            : (precio_data?.sku_tienda || _ovSku || manual_product?.sku || resolved.modelo || null);
         const sku_efectivo = (_raw_sku && _SKU_BASURA.test(_raw_sku)) ? null : _raw_sku;
         trace.paso_3_1_sku_efectivo = {
-            origen: precio_data?.sku_tienda ? 'marketplace_prices.sku_tienda'
-                : _ovSku ? 'override_manual'
-                : manual_product?.sku ? 'manual_product.sku'
-                : sourceData?.seller_custom_field ? 'vidriera_origen.seller_custom_field'
-                : resolved.modelo ? 'articulos.modelo'
-                : 'null',
+            origen: sourceData
+                ? (_ovSku ? 'override_manual'
+                    : manual_product?.sku ? 'manual_product.sku'
+                    : sourceData.seller_sku ? 'vidriera_origen.SELLER_SKU'
+                    : sourceData.seller_custom_field ? 'vidriera_origen.seller_custom_field'
+                    : precio_data?.sku_tienda ? 'marketplace_prices.sku_tienda'
+                    : resolved.modelo ? 'articulos.modelo'
+                    : 'null')
+                : (precio_data?.sku_tienda ? 'marketplace_prices.sku_tienda'
+                    : _ovSku ? 'override_manual'
+                    : manual_product?.sku ? 'manual_product.sku'
+                    : resolved.modelo ? 'articulos.modelo'
+                    : 'null'),
             valor: sku_efectivo,
         };
 

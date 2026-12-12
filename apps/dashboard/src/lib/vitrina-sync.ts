@@ -139,9 +139,13 @@ export async function applyVitrinaChanges(
         switch (f.writeKind) {
             case 'title':
             case 'shipping':
-            case 'sku':
             case 'pictures':
                 Object.assign(itemPatch, patch);
+                itemFields.push(a.field);
+                break;
+            case 'sku':
+                if (Array.isArray(patch.attributes)) attributes.push(...patch.attributes);
+                if (patch.seller_custom_field !== undefined) itemPatch.seller_custom_field = patch.seller_custom_field;
                 itemFields.push(a.field);
                 break;
             case 'attribute':

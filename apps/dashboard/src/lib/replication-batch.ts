@@ -47,8 +47,10 @@ export interface PreflightItem {
     logistic_type: string | null;
     articulo_id: string | null;
     cantidad_requerida: number;
+    source_sku: string | null;
     effective_sku: string | null;
     effective_gtin: string | null;
+    has_overrides?: boolean;
     effective_catalog_product_id: string | null;
     variations_count: number;
     source_price: number | null;
