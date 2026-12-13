@@ -46,14 +46,13 @@ export async function GET(req: NextRequest) {
             .select(`
                 id, marketplace_id, external_item_id, user_product_id, titulo,
                 precio_venta, stock_publicado, status_externo, listing_type_id,
-                free_shipping, tipo_publicacion, seller_sku, seller_custom_field, permalink,
-                marketplace_configs(account_name)
+                free_shipping, tipo_publicacion, seller_sku, seller_custom_field, permalink
             `)
             .eq('id', pubId)
             .single();
 
         if (pubErr || !pub) {
-            return NextResponse.json({ ok: false, error: 'Publicación no encontrada' }, { status: 404 });
+            return NextResponse.json({ ok: false, error: pubErr?.message || 'Publicación no encontrada' }, { status: 404 });
         }
 
         const { data: siblings } = pub.user_product_id
@@ -79,14 +78,13 @@ export async function GET(req: NextRequest) {
             .order('created_at', { ascending: true });
 
         const primaryMap = Array.isArray(mapRows) && mapRows.length > 0 ? mapRows[0] : null;
-        let referenceConditions: any[] = [];
+        let refRows: any[] = [];
         if (primaryMap?.articulo_id) {
-            const { data: refRows } = await supabaseAdmin
+            const { data } = await supabaseAdmin
                 .from('publicaciones_externas')
                 .select(`
                     id, marketplace_id, external_item_id, listing_type_id, free_shipping,
                     precio_venta, status_externo, tipo_publicacion,
-                    marketplace_configs(account_name),
                     mapeo_publicacion_articulo!inner(articulo_id, cantidad_requerida)
                 `)
                 .neq('marketplace_id', pub.marketplace_id)
@@ -96,22 +94,29 @@ export async function GET(req: NextRequest) {
                 .eq('status_externo', 'active')
                 .in('tipo_publicacion', ['tradicional', 'up'])
                 .limit(10);
-
-            referenceConditions = (refRows || []).map((r: any) => ({
-                external_item_id: r.external_item_id,
-                account_name: r.marketplace_configs?.account_name || r.marketplace_id,
-                listing_type_id: r.listing_type_id,
-                free_shipping: Boolean(r.free_shipping),
-                precio_venta: r.precio_venta != null ? Number(r.precio_venta) : null,
-            }));
+            refRows = data || [];
         }
+
+        const acctIds = Array.from(new Set([pub.marketplace_id, ...refRows.map((r: any) => r.marketplace_id)].filter(Boolean)));
+        const { data: acctRows } = acctIds.length > 0
+            ? await supabaseAdmin.from('marketplace_configs').select('id, account_name').in('id', acctIds)
+            : { data: [] as any[] };
+        const acctNameById = new Map<string, string>((acctRows || []).map((a: any) => [a.id, a.account_name]));
+
+        const referenceConditions = refRows.map((r: any) => ({
+            external_item_id: r.external_item_id,
+            account_name: acctNameById.get(r.marketplace_id) || r.marketplace_id,
+            listing_type_id: r.listing_type_id,
+            free_shipping: Boolean(r.free_shipping),
+            precio_venta: r.precio_venta != null ? Number(r.precio_venta) : null,
+        }));
 
         return NextResponse.json({
             ok: true,
             base: {
                 id: pub.id,
                 marketplace_id: pub.marketplace_id,
-                account_name: (pub as any).marketplace_configs?.account_name || pub.marketplace_id,
+                account_name: acctNameById.get(pub.marketplace_id) || pub.marketplace_id,
                 external_item_id: pub.external_item_id,
                 user_product_id: pub.user_product_id,
                 titulo: pub.titulo,
@@ -343,7 +348,7 @@ export async function POST(req: NextRequest) {
                     free_shipping: !!free_shipping,
                     ...(existing.shipping?.dimensions ? { dimensions: existing.shipping.dimensions } : {}),
                 },
-                ...(isLegacy ? { condition: existing.condition || 'new' } : {}),
+                condition: existing.condition || 'new',
                 sale_terms: saleTerms.length
                     ? saleTerms
                     : [
