@@ -73,8 +73,13 @@ export class MeliAdapter implements MarketplaceAdapter {
 
             try {
                 const url = `https://api.mercadolibre.com/items/${item.itemId}`;
-                const body = item.variationId
-                    ? { variations: [{ id: item.variationId, available_quantity: item.quantity }] }
+                const hasVariation = Boolean(item.variationId && item.variationId !== '0');
+                const parsedVariationId =
+                    hasVariation && /^\d+$/.test(String(item.variationId))
+                        ? Number(item.variationId)
+                        : item.variationId;
+                const body = hasVariation
+                    ? { variations: [{ id: parsedVariationId, available_quantity: item.quantity }] }
                     : { available_quantity: item.quantity };
 
                 const response = await axios.put(url, body, {

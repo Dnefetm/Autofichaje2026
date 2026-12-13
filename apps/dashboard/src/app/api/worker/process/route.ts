@@ -45,7 +45,6 @@ errors: [] as string[],
 try {
 const now = new Date();
 const currentMinute = now.getMinutes();
-const currentHour = now.getUTCHours();
 
 const { count } = await supabaseAdmin
 .from('jobs')
@@ -54,36 +53,33 @@ const { count } = await supabaseAdmin
 .lte('scheduled_at', now.toISOString());
 
 const isMaintenanceWindow = (currentMinute % 5 === 0);
-const isReconciliationHour = (currentHour % 6 === 0 && currentMinute < 2);
 
-// El catálogo YA NO se encola por ventana de reloj (hora%12 && minuto<2), que era
-// casi imposible de coincidir con cron-job.org a intervalos de 10 min. Ahora se
-// consulta webhook_config: si pasaron >12h desde el último encolado, toca encolar.
-// Se evalúa ANTES del guard de salida rápida (si la cola está vacía), que era el
-// punto ciego por el que nunca se encolaba.
-//
-// CAMBIO 4+5: leemos DOS topics en una sola consulta (0 queries extra en el guard):
-//   - catalog_sync_last      → dispara el catálogo cada 12h
-//   - replenishment_sync_last → dispara el carrusel de replenishment cada 12h
-//     (y de inmediato la primera vez, porque el topic aún no existe → timestamp 0).
+// El catálogo, replenishment y reconciliación se evalúan por ventana de tiempo en BD
+// (webhook_config) con 1 sola query en el guard de salida rápida:
+//   - catalog_sync_last      → cada 12h
+//   - replenishment_sync_last → cada 12h
+//   - reconciliation_last    → cada 6h (desacoplada de la ventana rígida 0-2 min)
 let isCatalogDue = false;
 let isReplenishmentDue = false;
+let isReconciliationDue = false;
 try {
     const { data: rows } = await supabaseAdmin
         .from('webhook_config')
         .select('topic, updated_at')
-        .in('topic', ['catalog_sync_last', 'replenishment_sync_last']);
+        .in('topic', ['catalog_sync_last', 'replenishment_sync_last', 'reconciliation_last']);
     const tsPorTopic = new Map<string, number>();
     for (const r of (rows || []) as any[]) {
         tsPorTopic.set(r.topic, r.updated_at ? new Date(r.updated_at).getTime() : 0);
     }
     const catTs = tsPorTopic.get('catalog_sync_last') ?? 0;
     const repTs = tsPorTopic.get('replenishment_sync_last') ?? 0;
+    const reconTs = tsPorTopic.get('reconciliation_last') ?? 0;
     isCatalogDue = (Date.now() - catTs) > 12 * 60 * 60 * 1000;
     isReplenishmentDue = (Date.now() - repTs) > 12 * 60 * 60 * 1000;
+    isReconciliationDue = (Date.now() - reconTs) > 6 * 60 * 60 * 1000;
 } catch { /* silencioso: si la tabla no responde, no bloquear el worker */ }
 
-if (count === 0 && !isMaintenanceWindow && !isReconciliationHour && !isCatalogDue && !isReplenishmentDue) {
+if (count === 0 && !isMaintenanceWindow && !isReconciliationDue && !isCatalogDue && !isReplenishmentDue) {
 return NextResponse.json({ ...results, skipped: true, reason: 'no_jobs', ms: Date.now() - now.getTime() });
 }
 
@@ -161,7 +157,7 @@ logger.info({ zombiesReleased: zombieData }, 'Reaper: jobs zombi liberados');
 }
 }
 
-if (count === 0 && !isReconciliationHour && !isCatalogDue && !isReplenishmentDue) {
+if (count === 0 && !isReconciliationDue && !isCatalogDue && !isReplenishmentDue) {
 earlyResponse = NextResponse.json({ ...results, skipped: true, reason: 'no_jobs_maintenance_done' });
 } else {
 
@@ -217,12 +213,27 @@ await supabaseAdmin.from('jobs').update({ status: 'pending' }).in('id', unproces
 
 results.jobsProcessed = totalProcessed;
 
-if (isReconciliationHour) {
+if (isReconciliationDue) {
+if (Date.now() - startTimeMs < 15000) {
 try {
+if (leaseAcquired) {
+await supabaseAdmin
+  .from('webhook_config')
+  .update({ updated_at: new Date().toISOString() })
+  .eq('topic', 'worker_active_lease')
+  .eq('label', runId);
+}
 await runReconciliation();
+await supabaseAdmin.from('webhook_config').upsert({
+  topic: 'reconciliation_last',
+  updated_at: new Date().toISOString(),
+}, { onConflict: 'topic' });
 (results as any).reconciliation = 'executed';
 } catch (reconErr: any) {
 results.errors.push(`Reconciliation failed: ${reconErr.message}`);
+}
+} else {
+(results as any).reconciliation = 'deferred_budget';
 }
 }
 
@@ -1323,7 +1334,7 @@ const { data: mappings } = await supabaseAdmin
 publicacion_id,
 cantidad_requerida,
 sincronizar_stock,
-publicaciones_externas!inner (id, marketplace_id, external_item_id, es_fuente_stock, status_externo, sub_status, sync_disabled, logistic_type, tipo_publicacion, par_item_id)
+publicaciones_externas!inner (id, marketplace_id, external_item_id, external_variation_id, es_fuente_stock, status_externo, sub_status, sync_disabled, logistic_type, tipo_publicacion, par_item_id)
 `)
 .eq('articulo_id', sku);
 if (!mappings || mappings.length === 0) return;
@@ -1382,7 +1393,15 @@ maxKits = Math.min(maxKits, Math.floor(compStock / comp.cantidad_requerida));
 }
 const finalStock = Math.max(0, maxKits);
 
-const syncResults = await meli.updateStock(pub.marketplace_id, [{ itemId: pub.external_item_id, quantity: finalStock }]);
+const variationId = pub.external_variation_id && pub.external_variation_id !== '0'
+  ? String(pub.external_variation_id)
+  : undefined;
+
+const syncResults = await meli.updateStock(pub.marketplace_id, [{
+  itemId: pub.external_item_id,
+  ...(variationId ? { variationId } : {}),
+  quantity: finalStock,
+}]);
 const errors = syncResults.filter((r: any) => r.status === 'error');
 if (errors.length > 0) {
 const firstError = errors[0].error;
@@ -1393,7 +1412,7 @@ const updateData: any = { stock_publicado: finalStock, actualizado_el: new Date(
 if (finalStock > 0 && pub.status_externo === 'paused') {
 try { await meli.activateListing(pub.marketplace_id, pub.external_item_id); updateData.status_externo = 'active'; } catch (_) {}
 }
-if (finalStock === 0 && pub.status_externo === 'active') {
+if (finalStock === 0 && pub.status_externo === 'active' && !variationId) {
 try { await meli.pauseListing(pub.marketplace_id, pub.external_item_id); updateData.status_externo = 'paused'; } catch (_) {}
 }
 await supabaseAdmin.from('publicaciones_externas').update(updateData).eq('id', pub.id);
@@ -1401,6 +1420,11 @@ successCount++;
 } catch (err: any) {
 const errMsg = err.message || '';
 if (errMsg.toLowerCase().includes('not_modifiable') || errMsg.toLowerCase().includes('not modifiable')) {
+if (errMsg.toLowerCase().includes('variation')) {
+  logger.warn({ external_item_id: pub.external_item_id, variationId: pub.external_variation_id, errMsg }, 'Variación no modificable en MeLi; se conserva logistic_type intacto');
+  failedVitrinas.push(`${pub.external_item_id}: ${errMsg}`);
+  continue;
+}
 if (errMsg.includes('item.catalog_listing') || errMsg.toLowerCase().includes('catalog_listing')) {
   // Publicación de catálogo vinculada a tradicional: MeLi replica stock desde la tradicional.
   // Apagar sincronizar_stock para este mapeo pero NUNCA apagar la vitrina con sync_disabled=true
@@ -1454,7 +1478,7 @@ async function handleSyncStockMapped(job: any, meli: MeliAdapter) {
 const { publicacion_id } = job.payload;
 const { data: pub } = await supabaseAdmin
 .from('publicaciones_externas')
-.select('id, marketplace_id, external_item_id, es_fuente_stock, logistic_type, status_externo, sub_status, tipo_publicacion, par_item_id')
+.select('id, marketplace_id, external_item_id, external_variation_id, es_fuente_stock, logistic_type, status_externo, sub_status, tipo_publicacion, par_item_id')
 .eq('id', publicacion_id)
 .single();
 if (!pub) return;
@@ -1511,14 +1535,31 @@ maxKits = Math.min(maxKits, Math.floor(compStock / comp.cantidad_requerida));
 }
 const finalStock = Math.max(0, maxKits);
 
+const variationId = pub.external_variation_id && pub.external_variation_id !== '0'
+  ? String(pub.external_variation_id)
+  : undefined;
+
 try {
-await meli.updateStock(pub.marketplace_id, [{ itemId: pub.external_item_id, quantity: finalStock }]);
+const syncResults = await meli.updateStock(pub.marketplace_id, [{
+  itemId: pub.external_item_id,
+  ...(variationId ? { variationId } : {}),
+  quantity: finalStock,
+}]);
+const errors = (syncResults || []).filter((r: any) => r.status === 'error');
+if (errors.length > 0) {
+const firstError = errors[0].error;
+throw new Error(`MeLi API: ${typeof firstError === 'object' ? JSON.stringify(firstError) : firstError}`);
+}
 await supabaseAdmin.from('publicaciones_externas')
 .update({ stock_publicado: finalStock, actualizado_el: new Date().toISOString() })
 .eq('id', pub.id);
 } catch (err: any) {
 const errMsg = err.message || '';
 if (errMsg.toLowerCase().includes('not_modifiable') || errMsg.toLowerCase().includes('not modifiable')) {
+if (errMsg.toLowerCase().includes('variation')) {
+  logger.warn({ external_item_id: pub.external_item_id, variationId: pub.external_variation_id, errMsg }, 'Variación no modificable en MeLi; se conserva logistic_type intacto');
+  throw err;
+}
 if (errMsg.includes('item.catalog_listing') || errMsg.toLowerCase().includes('catalog_listing')) {
   await supabaseAdmin.from('mapeo_publicacion_articulo').update({
     sincronizar_stock: false
@@ -1549,7 +1590,7 @@ try {
 await meli.activateListing(pub.marketplace_id, pub.external_item_id);
 await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'active' }).eq('id', pub.id);
 } catch (_) {}
-} else if (finalStock === 0 && pub.status_externo === 'active') {
+} else if (finalStock === 0 && pub.status_externo === 'active' && !variationId) {
 try {
 await meli.pauseListing(pub.marketplace_id, pub.external_item_id);
 await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'paused' }).eq('id', pub.id);
@@ -1637,7 +1678,7 @@ status: order.status,
 date_created: order.date_created,
 date_closed: order.date_closed ?? null,
 buyer_id: order.buyer?.id,
-total_amount: order.total_amount,
+total_amount: order.total_amount ?? order.paid_amount ?? 0,
 paid_amount: order.paid_amount ?? null,
 currency_id: order.currency_id ?? 'MXN',
 shipping_id: order.shipping?.id ?? null,

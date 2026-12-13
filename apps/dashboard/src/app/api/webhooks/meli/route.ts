@@ -69,15 +69,19 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ status: 'ignored', reason: 'topic_not_in_allowlist' });
         }
 
-        // BINGO: Redis Debounce ultra-rápido (El asesino de ráfagas original)
+        // BINGO: Redis Debounce ultra-rápido (fail-open hacia Postgres si Redis falla)
         if (redis) {
-            const resourceIdFast = String(resource).split('/').filter(Boolean).pop() ?? resource;
-            const dedupeKey = `webhook:meli:burst:${topic}:${resourceIdFast}`;
-            // 180 segundos de silencio para items, 60s para el resto
-            const exTime = topic === 'items' ? 180 : 60;
-            const inserted = await redis.set(dedupeKey, '1', { nx: true, ex: exTime });
-            if (!inserted) {
-                return NextResponse.json({ status: 'ignored', reason: 'redis_burst_debounce' });
+            try {
+                const resourceIdFast = String(resource).split('/').filter(Boolean).pop() ?? resource;
+                const dedupeKey = `webhook:meli:burst:${topic}:${resourceIdFast}`;
+                // 180 segundos de silencio para items, 60s para el resto
+                const exTime = topic === 'items' ? 180 : 60;
+                const inserted = await redis.set(dedupeKey, '1', { nx: true, ex: exTime });
+                if (!inserted) {
+                    return NextResponse.json({ status: 'ignored', reason: 'redis_burst_debounce' });
+                }
+            } catch (redisErr: any) {
+                logger.warn({ err: redisErr?.message || redisErr, topic }, 'Redis burst debounce falló; continuando fail-open hacia Postgres');
             }
         }
 
