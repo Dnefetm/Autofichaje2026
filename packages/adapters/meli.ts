@@ -2526,17 +2526,24 @@ export class MeliAdapter implements MarketplaceAdapter {
 
         const fetchChunk = async (chunk: string[]): Promise<any[]> => {
             const url = `https://api.mercadolibre.com/items?ids=${chunk.join(',')}&include_attributes=all`;
-            for (let attempt = 0; attempt < 2; attempt++) {
+            const delays = [800, 1600, 2500];
+            for (let attempt = 0; attempt <= delays.length; attempt++) {
                 try {
                     const resp = await axios.get(url, {
                         headers: { Authorization: `Bearer ${accessToken}` },
                         timeout: 12000,
                     });
-                    return Array.isArray(resp.data) ? resp.data : [];
+                    const list = Array.isArray(resp.data) ? resp.data : [];
+                    const hasTransientEntry = list.some((e: any) => e?.code === 429 || (e?.code != null && e.code >= 500));
+                    if (hasTransientEntry && attempt < delays.length) {
+                        await new Promise((r) => setTimeout(r, delays[attempt]));
+                        continue;
+                    }
+                    return list;
                 } catch (err: any) {
                     const status = err?.response?.status;
-                    if (attempt === 0 && (status === 429 || (status != null && status >= 500) || !status)) {
-                        await new Promise((r) => setTimeout(r, 600));
+                    if (attempt < delays.length && (status === 429 || status === 403 || (status != null && status >= 500) || !status)) {
+                        await new Promise((r) => setTimeout(r, delays[attempt]));
                         continue;
                     }
                     logger.warn({ accountId, chunkSize: chunk.length, status, error: err?.message }, 'getItemsPackageAttributesBatch chunk falló');
@@ -2546,10 +2553,8 @@ export class MeliAdapter implements MarketplaceAdapter {
             return [];
         };
 
-        for (let i = 0; i < chunks.length; i += 3) {
-            const wave = chunks.slice(i, i + 3);
-            const waveRes = await Promise.all(wave.map(fetchChunk));
-            for (const entry of waveRes.flat()) {
+        const ingestEntries = (entries: any[]) => {
+            for (const entry of entries) {
                 if (entry?.code !== 200 || !entry?.body?.id) continue;
                 const item = entry.body;
                 const attrMap = new Map<string, any>();
@@ -2605,6 +2610,25 @@ export class MeliAdapter implements MarketplaceAdapter {
                     volumetric_weight_g,
                     billable_weight_g,
                 });
+            }
+        };
+
+        for (let i = 0; i < chunks.length; i += 2) {
+            const wave = chunks.slice(i, i + 2);
+            const waveRes = await Promise.all(wave.map(fetchChunk));
+            ingestEntries(waveRes.flat());
+            if (i + 2 < chunks.length) {
+                await new Promise((r) => setTimeout(r, 250));
+            }
+        }
+
+        // Pasada de recuperación secuencial para chunks que hayan caído por rate limit
+        const missingIds = uniqueIds.filter((id) => !result.has(id));
+        if (missingIds.length > 0) {
+            for (let i = 0; i < missingIds.length; i += 20) {
+                await new Promise((r) => setTimeout(r, 350));
+                const entries = await fetchChunk(missingIds.slice(i, i + 20));
+                ingestEntries(entries);
             }
         }
 
