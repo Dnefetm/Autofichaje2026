@@ -330,8 +330,6 @@ export async function POST(req: NextRequest) {
                 condition: existing.condition || 'new',
                 catalog_product_id: existing.catalog_product_id,
                 catalog_listing: true,
-                ...(!isLegacy && existing.user_product_id ? { user_product_id: existing.user_product_id } : {}),
-                ...(!isLegacy && existing.family_id ? { family_id: existing.family_id } : {}),
             }
             : {
                 category_id: existing.category_id,
@@ -359,8 +357,6 @@ export async function POST(req: NextRequest) {
                     ? { title: existing.title }
                     : {
                         family_name: existing.family_name || String(existing.title || '').slice(0, 60),
-                        ...(existing.user_product_id ? { user_product_id: existing.user_product_id } : {}),
-                        ...(existing.family_id ? { family_id: existing.family_id } : {}),
                     }),
             };
 

@@ -151,7 +151,9 @@ export function LinkedConditionsCard({ publicacionId }: { publicacionId: string 
                 throw new Error(data?.error || 'Error creando condición de venta');
             }
             toast.success(
-                `Condición creada (${data.item_id})${data.linked_same_up ? ` · Enlazada a ${data.user_product_id}` : ''}`,
+                data.linked_same_up
+                    ? `Condición creada (${data.item_id}) · Enlazada a ${data.user_product_id}`
+                    : `Condición creada (${data.item_id})${data.user_product_id ? ` · MeLi asignó ${data.user_product_id} independiente` : ''}`,
             );
             setModalOpen(false);
             await loadData();
