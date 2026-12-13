@@ -4,7 +4,7 @@ import { SKU } from '@gestor/shared';
 import { supabase } from '@gestor/shared/lib/supabase';
 import { checkRateLimit } from '@gestor/shared/lib/rate-limiter';
 import logger from '@gestor/shared/lib/logger';
-import { decrypt, encrypt } from '@gestor/shared';
+import { getValidAccessToken, refreshMeliTokenAtomic } from '@gestor/shared/lib/meli-token';
 
 /**
  * Clasifica el tipo de publicación de MeLi a partir de los datos de la API.
@@ -55,41 +55,7 @@ export class MeliAdapter implements MarketplaceAdapter {
     };
 
     private async getAccessToken(accountId: string): Promise<string> {
-        const { data, error } = await supabase
-            .from('marketplace_tokens')
-            .select('access_token, refresh_token, expires_at')
-            .eq('marketplace_id', accountId)
-            .single();
-
-        if (error || !data) {
-            throw new Error(`No se pudo obtener el access_token para la cuenta ${accountId}`);
-        }
-
-        const expiresAt = new Date(data.expires_at).valueOf();
-        const now = Date.now();
-        const marginMs = 5 * 60 * 1000; // 5 minutos de seguridad
-
-        if (now >= expiresAt - marginMs) {
-            logger.info({ accountId }, 'El token de MeLi ha expirado (o está a punto). Ejecutando auto-refresh...');
-            try {
-                await this.refreshToken(accountId);
-
-                // Si el refresh fue exitoso, traemos la nueva info actualizada de la BD
-                const { data: newData, error: newError } = await supabase
-                    .from('marketplace_tokens')
-                    .select('access_token')
-                    .eq('marketplace_id', accountId)
-                    .single();
-
-                if (newError || !newData) throw newError;
-                return decrypt(newData.access_token);
-            } catch (err) {
-                logger.error({ accountId, err }, 'Fallo crítico al intentar renovar el token automáticamente');
-                throw new Error(`Token expirado y no se pudo renovar: ${accountId}`);
-            }
-        }
-
-        return decrypt(data.access_token);
+        return getValidAccessToken(accountId, supabase);
     }
 
     async updateStock(accountId: string, items: Array<{ itemId: string; variationId?: string; quantity: number }>): Promise<any> {
@@ -2382,73 +2348,12 @@ export class MeliAdapter implements MarketplaceAdapter {
     }
 
     async refreshToken(accountId: string): Promise<void> {
-        // 1. Extraer refresh_token actual
-        const { data, error } = await supabase
-            .from('marketplace_tokens')
-            .select('refresh_token')
-            .eq('marketplace_id', accountId)
-            .single();
-
-        if (error || !data || !data.refresh_token) {
-            throw new Error(`No hay refresh_token guardado para la cuenta ${accountId}`);
-        }
-
-        // 2. Leer credenciales POR CUENTA desde marketplace_configs.settings
-        const { data: config } = await supabase
-            .from('marketplace_configs')
-            .select('settings')
-            .eq('id', accountId)
-            .single();
-
-        const clientId = config?.settings?.client_id || process.env.MELI_CLIENT_ID || '';
-        const clientSecret = config?.settings?.client_secret || process.env.MELI_CLIENT_SECRET || '';
-
-        if (!clientId || !clientSecret) {
-            throw new Error(`Faltan credenciales OAuth para la cuenta ${accountId}. Configura client_id/client_secret en marketplace_configs.settings o en las env vars.`);
-        }
-
-        const decryptedRefresh = decrypt(data.refresh_token);
-
+        logger.info({ accountId }, 'Renovando token de Mercado Libre (motor atómico)...');
         try {
-            logger.info({ accountId }, 'Renovando token de Mercado Libre...');
-
-            const url = 'https://api.mercadolibre.com/oauth/token';
-            const payload = new URLSearchParams({
-                grant_type: 'refresh_token',
-                client_id: clientId,
-                client_secret: clientSecret,
-                refresh_token: decryptedRefresh
-            });
-
-            const response = await axios.post(url, payload.toString(), {
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'Accept': 'application/json'
-                }
-            });
-
-            const creds = response.data;
-            const new_access_token = creds.access_token;
-            const new_refresh_token = creds.refresh_token;
-            const expires_in = creds.expires_in;
-            const expires_at = new Date(Date.now() + expires_in * 1000).toISOString();
-
-            // Guardar AMBOS tokens (MeLi rota el refresh_token en cada uso)
-            const { error: updateError } = await supabase
-                .from('marketplace_tokens')
-                .update({
-                    access_token: encrypt(new_access_token),
-                    refresh_token: encrypt(new_refresh_token),
-                    expires_at: expires_at,
-                    updated_at: new Date().toISOString()
-                })
-                .eq('marketplace_id', accountId);
-
-            if (updateError) throw updateError;
-
+            await refreshMeliTokenAtomic(accountId, supabase, { forceRefresh: true });
             logger.info({ accountId }, 'Token de acceso MeLi renovado y encriptado exitosamente en BD.');
         } catch (oauthErr: any) {
-            logger.error({ accountId, error: oauthErr.response?.data || oauthErr.message }, 'Fallo en la comunicación con MeLi /oauth/token');
+            logger.error({ accountId, error: oauthErr?.message || oauthErr }, 'Fallo en renovación atómica con MeLi /oauth/token');
             throw oauthErr;
         }
     }

@@ -1,0 +1,126 @@
+name: Docker Dashboard (GHCR)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile.dashboard'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'apps/dashboard/**'
+      - 'packages/**'
+      - '.github/workflows/docker-dashboard.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker-dashboard:
+    name: Build, Smoke Test & Push GHCR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Check NEXT_PUBLIC build secrets
+        id: check_env
+        env:
+          S_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          S_ANON: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+          S_APP: ${{ secrets.NEXT_PUBLIC_APP_URL }}
+          S_SITE: ${{ secrets.NEXT_PUBLIC_SITE_URL }}
+          S_MELI: ${{ secrets.NEXT_PUBLIC_MELI_APP_ID }}
+        run: |
+          if [ -n "$S_URL" ] && [ -n "$S_ANON" ] && [ -n "$S_APP" ] && [ -n "$S_SITE" ] && [ -n "$S_MELI" ]; then
+            echo "has_real_public_env=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_real_public_env=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Faltan uno o más secrets NEXT_PUBLIC_* (NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, NEXT_PUBLIC_APP_URL, NEXT_PUBLIC_SITE_URL, NEXT_PUBLIC_MELI_APP_ID). Se ejecutará build + smoke-test con placeholders SIN publicar imagen con placeholders en GHCR."
+          fi
+
+      - name: Build local Docker image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.dashboard
+          load: true
+          push: false
+          tags: autofichaje-dashboard:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co' }}
+            NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key' }}
+            NEXT_PUBLIC_APP_URL=${{ secrets.NEXT_PUBLIC_APP_URL || 'http://127.0.0.1:3000' }}
+            NEXT_PUBLIC_SITE_URL=${{ secrets.NEXT_PUBLIC_SITE_URL || 'http://127.0.0.1:3000' }}
+            NEXT_PUBLIC_MELI_APP_ID=${{ secrets.NEXT_PUBLIC_MELI_APP_ID || '0000000000' }}
+
+      - name: Smoke test container (/api/health)
+        env:
+          SUPABASE_URL: "https://placeholder.supabase.co"
+          SUPABASE_SERVICE_ROLE_KEY: "ci_smoke_placeholder_not_a_secret"
+          MARKETPLACE_TOKENS_ENCRYPTION_KEY: "ci_smoke_placeholder_key_32bytes"
+        run: |
+          docker run -d --name dashboard-smoke -p 3000:3000 \
+            -e SUPABASE_URL \
+            -e SUPABASE_SERVICE_ROLE_KEY \
+            -e MARKETPLACE_TOKENS_ENCRYPTION_KEY \
+            autofichaje-dashboard:smoke
+          ok=0
+          for i in $(seq 1 20); do
+            if body=$(curl -fsS http://127.0.0.1:3000/api/health 2>/dev/null); then
+              echo "Attempt $i OK: $body"
+              echo "$body" | grep -q '"ok":true'
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" -ne 1 ]; then
+            docker logs dashboard-smoke || true
+            exit 1
+          fi
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f dashboard-smoke || true
+
+      - name: Log in to GHCR
+        if: steps.check_env.outputs.has_real_public_env == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata (GHCR lowercase tags)
+        id: meta
+        if: steps.check_env.outputs.has_real_public_env == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/autofichaje2026-dashboard
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push immutable image to GHCR
+        if: steps.check_env.outputs.has_real_public_env == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.dashboard
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          build-args: |
+            NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+            NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+            NEXT_PUBLIC_APP_URL=${{ secrets.NEXT_PUBLIC_APP_URL }}
+            NEXT_PUBLIC_SITE_URL=${{ secrets.NEXT_PUBLIC_SITE_URL }}
+            NEXT_PUBLIC_MELI_APP_ID=${{ secrets.NEXT_PUBLIC_MELI_APP_ID }}
