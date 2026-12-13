@@ -5,15 +5,15 @@
 
 export interface ReplicationPolicies {
     price_policy: 'target_engine' | 'keep_source';
-    catalog_policy: 'auto_catalog' | 'traditional_only';
+    catalog_policy: 'validated_catalog' | 'traditional_only';
     title_policy: 'ai_60' | 'keep_source';
     initial_state_policy: 'active' | 'paused';
     stock_buffer_two_accounts: boolean;
 }
 
 export const DEFAULT_REPLICATION_POLICIES: ReplicationPolicies = {
-    price_policy: 'target_engine',
-    catalog_policy: 'auto_catalog',
+    price_policy: 'keep_source',
+    catalog_policy: 'validated_catalog',
     title_policy: 'ai_60',
     initial_state_policy: 'active',
     stock_buffer_two_accounts: true,
@@ -52,6 +52,9 @@ export interface PreflightItem {
     effective_gtin: string | null;
     has_overrides?: boolean;
     effective_catalog_product_id: string | null;
+    catalog_decision?: 'approve' | 'discard' | null;
+    approved_catalog_product_id?: string | null;
+    catalog_congruence_level?: 'congruent_inherited' | 'needs_review' | 'mismatch' | 'none' | null;
     variations_count: number;
     source_price: number | null;
     target_price: number | null;
@@ -72,25 +75,44 @@ export interface PreflightItem {
 
 export function normalizeReplicationPolicies(raw: Partial<ReplicationPolicies> | null | undefined): ReplicationPolicies {
     return {
-        price_policy: raw?.price_policy === 'keep_source' ? 'keep_source' : 'target_engine',
-        catalog_policy: raw?.catalog_policy === 'traditional_only' ? 'traditional_only' : 'auto_catalog',
+        price_policy: raw?.price_policy === 'target_engine' ? 'target_engine' : 'keep_source',
+        catalog_policy: raw?.catalog_policy === 'traditional_only' ? 'traditional_only' : 'validated_catalog',
         title_policy: raw?.title_policy === 'keep_source' ? 'keep_source' : 'ai_60',
         initial_state_policy: raw?.initial_state_policy === 'paused' ? 'paused' : 'active',
         stock_buffer_two_accounts: raw?.stock_buffer_two_accounts !== false,
     };
 }
 
+export function buildComponentsSignature(
+    components: Array<{ articulo_id: string; cantidad_requerida?: number | null }> | null | undefined,
+): string | null {
+    if (!Array.isArray(components) || components.length === 0) return null;
+    const cleaned = components
+        .filter((c) => Boolean(c?.articulo_id))
+        .map((c) => ({
+            articulo_id: String(c.articulo_id).trim(),
+            qty: Math.max(1, Number(c.cantidad_requerida || 1)),
+        }))
+        .sort((a, b) => a.articulo_id.localeCompare(b.articulo_id));
+    if (cleaned.length <= 1) return null;
+    return cleaned.map((c) => `${c.articulo_id}:q${c.qty}`).join('|');
+}
+
 /**
- * Llave de idempotencia determinística orientada al artículo (y piezas de pack) en destino.
+ * Llave de idempotencia determinística orientada al artículo (y piezas de pack o kit) en destino.
  * Si la publicación origen no está mapeada aún, usa su external_item_id origen.
  */
 export function buildReplicationIdempotencyKey(params: {
     articulo_id?: string | null;
     cantidad_requerida?: number | null;
+    components_signature?: string | null;
     source_item_id: string;
     target_marketplace_id: string;
 }): string {
     const target = String(params.target_marketplace_id || '').trim();
+    if (params.components_signature) {
+        return `kit:${params.components_signature}:dst:${target}`;
+    }
     const art = params.articulo_id ? String(params.articulo_id).trim() : '';
     if (art) {
         const qty = Math.max(1, Number(params.cantidad_requerida || 1));

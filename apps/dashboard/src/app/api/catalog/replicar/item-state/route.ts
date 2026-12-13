@@ -509,3 +509,145 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: false, error: err?.message || 'Error procesando item-state' }, { status: 500 });
     }
 }
+
+/**
+ * PATCH /api/catalog/replicar/item-state
+ * Persiste decisiones explícitas del operario sobre catálogo (Aprobar / Corregir / Descartar)
+ * dentro de overrides_json sin alterar otros overrides previos ni la cuenta origen.
+ */
+export async function PATCH(req: NextRequest) {
+    try {
+        const body = await req.json().catch(() => null);
+        const action = String(body?.action || '').trim();
+        const targetId = String(body?.target_marketplace_id || '').trim();
+
+        if (!targetId) {
+            return NextResponse.json({ ok: false, error: 'Se requiere target_marketplace_id' }, { status: 400 });
+        }
+
+        if (action === 'save_catalog_decision') {
+            const sourcePubId = String(body?.source_publicacion_id || '').trim();
+            const rawDecision = body?.catalog_decision;
+            const decision = rawDecision === 'approve' || rawDecision === 'discard' ? rawDecision : null;
+            const approvedId = body?.approved_catalog_product_id
+                ? String(body.approved_catalog_product_id).trim().toUpperCase()
+                : null;
+            const approvedName = body?.approved_catalog_name
+                ? String(body.approved_catalog_name).trim().slice(0, 200)
+                : null;
+
+            if (!sourcePubId) {
+                return NextResponse.json({ ok: false, error: 'Se requiere source_publicacion_id' }, { status: 400 });
+            }
+            if (decision === 'approve' && (!approvedId || !/^MLM\d+$/i.test(approvedId))) {
+                return NextResponse.json(
+                    { ok: false, error: 'Para aprobar catálogo se requiere un catalog_product_id válido (ej. MLM123456)' },
+                    { status: 400 },
+                );
+            }
+
+            const { data: existing } = await supabaseAdmin
+                .from('replication_item_state')
+                .select('excluded, exclude_reason, overrides_json')
+                .eq('target_marketplace_id', targetId)
+                .eq('source_publicacion_id', sourcePubId)
+                .maybeSingle();
+
+            const nextOv: Record<string, any> =
+                existing?.overrides_json && typeof existing.overrides_json === 'object' && !Array.isArray(existing.overrides_json)
+                    ? { ...existing.overrides_json }
+                    : {};
+
+            if (decision === 'approve') {
+                nextOv.catalog_decision = 'approve';
+                nextOv.approved_catalog_product_id = approvedId;
+                if (approvedName) nextOv.approved_catalog_name = approvedName;
+                delete nextOv.skip_catalog;
+            } else if (decision === 'discard') {
+                nextOv.catalog_decision = 'discard';
+                nextOv.skip_catalog = true;
+                delete nextOv.approved_catalog_product_id;
+                delete nextOv.approved_catalog_name;
+            } else {
+                delete nextOv.catalog_decision;
+                delete nextOv.skip_catalog;
+                delete nextOv.approved_catalog_product_id;
+                delete nextOv.approved_catalog_name;
+            }
+
+            const { data: saved, error: saveErr } = await supabaseAdmin
+                .from('replication_item_state')
+                .upsert({
+                    target_marketplace_id: targetId,
+                    source_publicacion_id: sourcePubId,
+                    excluded: Boolean(existing?.excluded),
+                    exclude_reason: existing?.exclude_reason ?? null,
+                    overrides_json: nextOv,
+                    updated_at: new Date().toISOString(),
+                }, { onConflict: 'target_marketplace_id,source_publicacion_id' })
+                .select('*')
+                .single();
+
+            if (saveErr) {
+                return NextResponse.json({ ok: false, error: saveErr.message }, { status: 500 });
+            }
+            return NextResponse.json({ ok: true, state: saved });
+        }
+
+        if (action === 'bulk_approve_catalog') {
+            const rawItems: Array<{ source_publicacion_id: string; catalog_product_id: string; catalog_name?: string }> =
+                Array.isArray(body?.items) ? body.items : [];
+            const validItems = rawItems
+                .filter((it) => it?.source_publicacion_id && it?.catalog_product_id && /^MLM\d+$/i.test(String(it.catalog_product_id).trim()))
+                .slice(0, 50);
+
+            if (validItems.length === 0) {
+                return NextResponse.json({ ok: false, error: 'No hay ítems válidos para aprobar en bloque' }, { status: 400 });
+            }
+
+            const pubIds = validItems.map((it) => String(it.source_publicacion_id).trim());
+            const { data: existingRows } = await supabaseAdmin
+                .from('replication_item_state')
+                .select('source_publicacion_id, excluded, exclude_reason, overrides_json')
+                .eq('target_marketplace_id', targetId)
+                .in('source_publicacion_id', pubIds);
+
+            const exMap = new Map<string, any>((existingRows || []).map((r: any) => [r.source_publicacion_id, r]));
+            const nowIso = new Date().toISOString();
+
+            const upsertRows = validItems.map((it) => {
+                const pid = String(it.source_publicacion_id).trim();
+                const ex = exMap.get(pid);
+                const nextOv: Record<string, any> =
+                    ex?.overrides_json && typeof ex.overrides_json === 'object' && !Array.isArray(ex.overrides_json)
+                        ? { ...ex.overrides_json }
+                        : {};
+                nextOv.catalog_decision = 'approve';
+                nextOv.approved_catalog_product_id = String(it.catalog_product_id).trim().toUpperCase();
+                if (it.catalog_name) nextOv.approved_catalog_name = String(it.catalog_name).trim().slice(0, 200);
+                delete nextOv.skip_catalog;
+                return {
+                    target_marketplace_id: targetId,
+                    source_publicacion_id: pid,
+                    excluded: Boolean(ex?.excluded),
+                    exclude_reason: ex?.exclude_reason ?? null,
+                    overrides_json: nextOv,
+                    updated_at: nowIso,
+                };
+            });
+
+            const { error: upErr } = await supabaseAdmin
+                .from('replication_item_state')
+                .upsert(upsertRows, { onConflict: 'target_marketplace_id,source_publicacion_id' });
+
+            if (upErr) {
+                return NextResponse.json({ ok: false, error: upErr.message }, { status: 500 });
+            }
+            return NextResponse.json({ ok: true, count: upsertRows.length });
+        }
+
+        return NextResponse.json({ ok: false, error: `Acción PATCH no soportada: ${action}` }, { status: 400 });
+    } catch (err: any) {
+        return NextResponse.json({ ok: false, error: err?.message || 'Error guardando decisión de catálogo' }, { status: 500 });
+    }
+}

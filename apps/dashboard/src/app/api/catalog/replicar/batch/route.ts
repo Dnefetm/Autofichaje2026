@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { dispatchWorker } from '@/lib/dispatch-worker';
 import {
+    buildComponentsSignature,
     buildReplicationIdempotencyKey,
     normalizeReplicationPolicies,
 } from '@/lib/replication-batch';
@@ -94,8 +95,16 @@ export async function POST(req: NextRequest) {
         }
 
         const mapByPub = new Map<string, any>();
+        const compsByPub = new Map<string, Array<{ articulo_id: string; cantidad_requerida: number }>>();
         for (const m of maps || []) {
             if (!mapByPub.has(m.publicacion_id)) mapByPub.set(m.publicacion_id, m);
+            if (m.articulo_id) {
+                if (!compsByPub.has(m.publicacion_id)) compsByPub.set(m.publicacion_id, []);
+                compsByPub.get(m.publicacion_id)!.push({
+                    articulo_id: String(m.articulo_id),
+                    cantidad_requerida: Math.max(1, Number(m.cantidad_requerida || 1)),
+                });
+            }
         }
 
         const itemIds = pubs.map((p: any) => p.external_item_id).filter(Boolean);
@@ -130,11 +139,14 @@ export async function POST(req: NextRequest) {
 
         for (const p of sortedPubs) {
             const m = mapByPub.get(p.id);
+            const comps = compsByPub.get(p.id) || [];
+            const compSig = buildComponentsSignature(comps);
             const artId: string | null = m?.articulo_id ?? null;
             const packQty = Math.max(1, Number(m?.cantidad_requerida || 1));
             const key = buildReplicationIdempotencyKey({
                 articulo_id: artId,
                 cantidad_requerida: packQty,
+                components_signature: compSig,
                 source_item_id: p.external_item_id,
                 target_marketplace_id: targetId,
             });
@@ -165,7 +177,15 @@ export async function POST(req: NextRequest) {
                     logistic_type: p.logistic_type ?? null,
                     seller_sku: effectiveSellerSku,
                     gtin: effectiveGtin,
-                    effective_catalog_product_id: ov?.skip_catalog ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null),
+                    catalog_decision: ov?.catalog_decision === 'approve' || ov?.catalog_decision === 'discard'
+                        ? ov.catalog_decision
+                        : (ov?.skip_catalog ? 'discard' : null),
+                    approved_catalog_product_id: (ov?.catalog_decision === 'approve' && ov?.approved_catalog_product_id)
+                        ? String(ov.approved_catalog_product_id).trim()
+                        : null,
+                    effective_catalog_product_id: (ov?.catalog_decision === 'approve' && ov?.approved_catalog_product_id)
+                        ? String(ov.approved_catalog_product_id).trim()
+                        : (ov?.skip_catalog || ov?.catalog_decision === 'discard' ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null)),
                     force_duplicate: forceDuplicateIds.has(p.id),
                     ...(ov ? { overrides: ov } : {}),
                 },

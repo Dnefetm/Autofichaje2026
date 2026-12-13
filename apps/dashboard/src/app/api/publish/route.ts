@@ -636,6 +636,7 @@ export async function POST(req: NextRequest) {
             gtins: dupGtinsParsed.list,
             listing_type_id,
             cantidad_requerida: reqPackQty,
+            ...(sourceKitComponents.length > 0 ? { components: sourceKitComponents } : {}),
         });
 
         const acctDup = dupByAccountMap[marketplace_id];
@@ -1951,7 +1952,7 @@ export async function POST(req: NextRequest) {
                 const optMsg = String(optinErr?.message || optinErr || '');
                 const isTransientOptin =
                     created.status === 'paused'
-                    || /must be active|picture_download_pending|429|5\d\d|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(optMsg);
+                    || /must be active|picture_download_pending|429|(?:\b(?:500|502|503|504)\b|status\s*code\s*5\d\d|http\s*5\d\d)|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(optMsg);
                 if (isTransientOptin) {
                     catalogOptinPendiente = true;
                     trace.paso_12b_catalogo = {

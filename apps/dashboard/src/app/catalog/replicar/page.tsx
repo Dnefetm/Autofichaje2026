@@ -22,6 +22,7 @@ import {
 } from '@/lib/replication-batch';
 import { BatchMonitorDrawer } from './batch-monitor-drawer';
 import { ItemReviewModal } from './item-review-modal';
+import { CatalogReviewModal } from './catalog-review-modal';
 
 interface Account {
     id: string;
@@ -57,8 +58,11 @@ function ReplicarContent() {
     const [tabCounts, setTabCounts] = useState<{ mapped: number; unmapped: number }>({ mapped: 0, unmapped: 0 });
     const [statusCounts, setStatusCounts] = useState<{ clean: number; failed: number; excluded: number }>({ clean: 0, failed: 0, excluded: 0 });
 
-    // Modal Revisar / Corregir + acción Posponer/Restaurar
+    // Modal Revisar / Corregir + Validador de Catálogos + acción Posponer/Restaurar
     const [reviewPubId, setReviewPubId] = useState<string | null>(null);
+    const [catalogReviewOpen, setCatalogReviewOpen] = useState(false);
+    const [catalogReviewIds, setCatalogReviewIds] = useState<string[]>([]);
+    const [expandedAssocIds, setExpandedAssocIds] = useState<Set<string>>(new Set());
     const [excludingIds, setExcludingIds] = useState(false);
 
     // Datos y paginación
@@ -525,8 +529,8 @@ function ReplicarContent() {
                                     onChange={e => setPolicies(p => ({ ...p, price_policy: e.target.value as any }))}
                                     className="mt-0.5 w-full px-2.5 py-1.5 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
                                 >
+                                    <option value="keep_source">Conservar precio origen (recomendado)</option>
                                     <option value="target_engine">Motor V2 cuenta destino</option>
-                                    <option value="keep_source">Conservar precio origen</option>
                                 </select>
                             </label>
                             <label className="block">
@@ -536,7 +540,7 @@ function ReplicarContent() {
                                     onChange={e => setPolicies(p => ({ ...p, catalog_policy: e.target.value as any }))}
                                     className="mt-0.5 w-full px-2.5 py-1.5 border border-[var(--border)] rounded-lg bg-[var(--surface)]"
                                 >
-                                    <option value="auto_catalog">Tradicional + Catálogo (auto GTIN + optin)</option>
+                                    <option value="validated_catalog">Tradicional + Catálogo validado por operario</option>
                                     <option value="traditional_only">Solo Tradicional</option>
                                 </select>
                             </label>
@@ -745,13 +749,27 @@ function ReplicarContent() {
                         )}
                     </div>
 
-                    <Btn
-                        onClick={runPreflight}
-                        disabled={selectedMap.size === 0 || selectedStats.hasMixed || !sourceId || !targetId || sourceId === targetId}
-                        icon={<Sparkles className="w-4 h-4" />}
-                    >
-                        Pre-vuelo y Copiar ({selectedMap.size})
-                    </Btn>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {selectedMap.size > 0 && policies.catalog_policy === 'validated_catalog' && (
+                            <Btn
+                                variant="ghost"
+                                onClick={() => {
+                                    setCatalogReviewIds(Array.from(selectedMap.keys()));
+                                    setCatalogReviewOpen(true);
+                                }}
+                                icon={<Layers className="w-4 h-4 text-[var(--accent)]" />}
+                            >
+                                Validar catálogos ({selectedMap.size})
+                            </Btn>
+                        )}
+                        <Btn
+                            onClick={runPreflight}
+                            disabled={selectedMap.size === 0 || selectedStats.hasMixed || !sourceId || !targetId || sourceId === targetId}
+                            icon={<Sparkles className="w-4 h-4" />}
+                        >
+                            Pre-vuelo y Copiar ({selectedMap.size})
+                        </Btn>
+                    </div>
                 </div>
 
                 {/* Tabla de candidatas */}
@@ -828,6 +846,34 @@ function ReplicarContent() {
                                                                         <Layers className="w-2.5 h-2.5" /> {it.effective_catalog_product_id}
                                                                     </span>
                                                                 )}
+                                                                {it.catalog_decision === 'approve' && (
+                                                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--ok)]/15 text-[var(--ok)] font-bold">
+                                                                        ✅ Cat. aprobado ({it.approved_catalog_product_id || it.effective_catalog_product_id})
+                                                                    </span>
+                                                                )}
+                                                                {it.catalog_decision === 'discard' && (
+                                                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--text-muted)] font-semibold border border-[var(--border)]">
+                                                                        🚫 Solo tradicional
+                                                                    </span>
+                                                                )}
+                                                                {Number(it.associated_conditions_count || 0) > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={e => {
+                                                                            e.stopPropagation();
+                                                                            setExpandedAssocIds(prev => {
+                                                                                const next = new Set(prev);
+                                                                                if (next.has(it.publicacion_id)) next.delete(it.publicacion_id);
+                                                                                else next.add(it.publicacion_id);
+                                                                                return next;
+                                                                            });
+                                                                        }}
+                                                                        className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent)]/10 text-[var(--accent)] font-bold hover:brightness-110"
+                                                                        title="Publicación base elegida automáticamente; ver condiciones asociadas en origen"
+                                                                    >
+                                                                        Base · +{it.associated_conditions_count} cond. en origen
+                                                                    </button>
+                                                                )}
                                                                 {Number(it.variations_count || 0) > 0 && (
                                                                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--warn)]/10 text-[var(--warn)] font-semibold">
                                                                         +{it.variations_count} var.
@@ -839,6 +885,17 @@ function ReplicarContent() {
                                                                     </span>
                                                                 )}
                                                             </div>
+                                                            {expandedAssocIds.has(it.publicacion_id) && Array.isArray(it.associated_conditions_json) && (
+                                                                <div className="mt-1.5 p-2 rounded border border-[var(--border)] bg-[var(--surface-2)] space-y-1 text-[10px]" onClick={e => e.stopPropagation()}>
+                                                                    <p className="font-bold text-[var(--text-muted)]">Condiciones asociadas en origen (mismo {it.user_product_id || 'UP'}):</p>
+                                                                    {it.associated_conditions_json.map((ac: any) => (
+                                                                        <div key={ac.external_item_id} className="flex items-center justify-between gap-2 font-mono text-[var(--text-faint)]">
+                                                                            <span>{ac.external_item_id} · {ac.listing_type_id === 'gold_pro' ? 'Premium' : 'Clásica'} · {ac.free_shipping ? 'Envío gratis' : 'Sin envío'}</span>
+                                                                            <span className="font-bold text-[var(--text)]">${Number(ac.precio_venta || 0).toLocaleString('es-MX')}</span>
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )}
                                                             {it.last_error_status && (
                                                                 <p className="mt-1 text-[10px] text-[var(--err)] bg-[var(--err)]/10 border border-[var(--err)]/25 rounded px-1.5 py-0.5 line-clamp-2">
                                                                     <strong>Error ({it.last_error_code || it.last_error_status}):</strong> {it.last_error_message}
@@ -1024,9 +1081,13 @@ function ReplicarContent() {
                                                                 <p className="font-mono text-[10px]">
                                                                     {it.effective_gtin ? `GTIN: ${it.effective_gtin}` : 'Sin GTIN'}
                                                                 </p>
-                                                                {it.effective_catalog_product_id && (
-                                                                    <p className="font-mono text-[10px] text-[var(--ok)]">Cat: {it.effective_catalog_product_id}</p>
-                                                                )}
+                                                                {it.catalog_decision === 'approve' && it.approved_catalog_product_id ? (
+                                                                    <p className="font-mono text-[10px] text-[var(--ok)] font-bold">✅ Cat: {it.approved_catalog_product_id}</p>
+                                                                ) : it.catalog_decision === 'discard' ? (
+                                                                    <p className="font-mono text-[10px] text-[var(--text-faint)]">🚫 Solo tradicional</p>
+                                                                ) : it.effective_catalog_product_id ? (
+                                                                    <p className="font-mono text-[10px] text-[var(--warn)]">🟡 Sin aprobar ({it.effective_catalog_product_id})</p>
+                                                                ) : null}
                                                             </td>
                                                             <td className="px-3 py-2 align-top">
                                                                 <p className="font-bold text-[var(--text)]">{fmtMoney(it.target_price)}</p>
@@ -1090,6 +1151,18 @@ function ReplicarContent() {
                                 Se encolarán <strong>{preflightCheckedIds.size}</strong> publicación(es) hacia la cuenta destino.
                             </span>
                             <div className="flex flex-wrap gap-2">
+                                {policies.catalog_policy === 'validated_catalog' && preflightResult && (
+                                    <Btn
+                                        variant="ghost"
+                                        onClick={() => {
+                                            setCatalogReviewIds(preflightResult.items.map(i => i.publicacion_id));
+                                            setCatalogReviewOpen(true);
+                                        }}
+                                        icon={<Layers className="w-4 h-4 text-[var(--accent)]" />}
+                                    >
+                                        Validar catálogos ({preflightResult.items.length})
+                                    </Btn>
+                                )}
                                 {preflightResult && preflightResult.summary.blocked > 0 && (
                                     <Btn
                                         variant="ghost"
@@ -1133,6 +1206,18 @@ function ReplicarContent() {
                 sourcePublicacionId={reviewPubId}
                 targetMarketplaceId={targetId}
                 onSaved={() => {
+                    loadCandidates(page);
+                    if (preflightOpen) runPreflight();
+                }}
+            />
+
+            <CatalogReviewModal
+                open={catalogReviewOpen}
+                onClose={() => setCatalogReviewOpen(false)}
+                sourceMarketplaceId={sourceId}
+                targetMarketplaceId={targetId}
+                publicacionIds={catalogReviewIds}
+                onUpdated={() => {
                     loadCandidates(page);
                     if (preflightOpen) runPreflight();
                 }}

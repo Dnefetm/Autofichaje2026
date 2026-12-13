@@ -144,6 +144,55 @@ export class MeliAdapter implements MarketplaceAdapter {
         });
     }
 
+    async deleteListing(accountId: string, itemId: string): Promise<void> {
+        const accessToken = await this.getAccessToken(accountId);
+        await axios.put(`https://api.mercadolibre.com/items/${itemId}`, { deleted: true }, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+    }
+
+    async closeAndDeleteListing(accountId: string, itemId: string): Promise<{ closed: boolean; deleted: boolean; warning?: string }> {
+        const accessToken = await this.getAccessToken(accountId);
+        const headers = { Authorization: `Bearer ${accessToken}` };
+        let status: string | null = null;
+        let subStatus: string[] = [];
+        try {
+            const infoResp = await axios.get(`https://api.mercadolibre.com/items/${itemId}?attributes=id,status,sub_status`, { headers });
+            status = infoResp.data?.status ?? null;
+            subStatus = Array.isArray(infoResp.data?.sub_status) ? infoResp.data.sub_status : [];
+        } catch (err: any) {
+            if (err.response?.status === 404) {
+                return { closed: true, deleted: true, warning: 'Item no encontrado en MeLi (404)' };
+            }
+            throw err;
+        }
+
+        let closed = status === 'closed';
+        let deleted = subStatus.includes('deleted');
+
+        if (!closed) {
+            await this.closeListing(accountId, itemId);
+            closed = true;
+            await new Promise(r => setTimeout(r, 400));
+        }
+
+        if (!deleted) {
+            try {
+                await this.deleteListing(accountId, itemId);
+                deleted = true;
+            } catch (delErr: any) {
+                const msg = JSON.stringify(delErr?.response?.data || delErr?.message || '').toLowerCase();
+                if (msg.includes('already') || msg.includes('deleted') || delErr?.response?.status === 404) {
+                    deleted = true;
+                } else {
+                    throw new Error(`MeLi deleteListing ${itemId} falló: ${JSON.stringify(delErr?.response?.data || delErr?.message)}`);
+                }
+            }
+        }
+
+        return { closed, deleted };
+    }
+
     async getAccountItems(accountId: string): Promise<string[]> {
         const accessToken = await this.getAccessToken(accountId);
         let itemIds: string[] = [];
@@ -1815,6 +1864,9 @@ export class MeliAdapter implements MarketplaceAdapter {
         condition?: string;
         shipping?: any;
         channels?: string[];
+        user_product_id?: string;
+        family_id?: number | string;
+        seller_custom_field?: string;
     }): Promise<{
         item_id: string;
         user_product_id: string | null;
@@ -1872,6 +1924,32 @@ export class MeliAdapter implements MarketplaceAdapter {
             status: respData.status || '',
             raw: respData,
         };
+    }
+
+    /**
+     * validateItemDetailed — Ejecuta POST /items/validate en MeLi con detalle completo (solo lectura, sin publicar).
+     */
+    async validateItemDetailed(accountId: string, itemBody: Record<string, any>): Promise<{
+        valid: boolean;
+        status: number;
+        data?: any;
+        error?: any;
+    }> {
+        const accessToken = await this.getAccessToken(accountId);
+        try {
+            const resp = await axios.post(
+                'https://api.mercadolibre.com/items/validate',
+                itemBody,
+                { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' } }
+            );
+            return { valid: true, status: resp.status, data: resp.data };
+        } catch (err: any) {
+            return {
+                valid: false,
+                status: err.response?.status || 500,
+                error: err.response?.data || err.message,
+            };
+        }
     }
 
     /**

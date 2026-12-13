@@ -209,6 +209,7 @@ export async function checkPublishDuplicates(
         gtins?: string[];
         listing_type_id?: string | null;
         cantidad_requerida?: number;
+        components?: Array<{ articulo_id: string; cantidad_requerida: number }>;
     },
 ): Promise<Record<string, AccountDuplicateStatus>> {
     const accounts = Array.from(new Set((input.marketplace_ids || []).filter(Boolean)));
@@ -246,17 +247,31 @@ export async function checkPublishDuplicates(
         precio_venta: number | null;
         permalink: string | null;
         cantidad_requerida: number | null;
+        components_signature: string | null;
         matched_by: Set<'articulo' | 'sku' | 'gtin'>;
     };
 
+    const normalizeCompSig = (comps: Array<{ articulo_id: string; cantidad_requerida?: number | null }> | null | undefined) => {
+        if (!Array.isArray(comps) || comps.length === 0) return null;
+        return comps
+            .filter((c) => Boolean(c?.articulo_id))
+            .map((c) => `${String(c.articulo_id).trim()}:${Math.max(1, Number(c.cantidad_requerida || 1))}`)
+            .sort()
+            .join('|');
+    };
+    const reqCompSig = input.components && input.components.length > 0
+        ? normalizeCompSig(input.components)
+        : (input.articulo_id ? `${input.articulo_id}:${Math.max(1, Number(input.cantidad_requerida || 1))}` : null);
+
     const byKey = new Map<string, CandidateRow>();
-    const mergeRow = (row: any, by: 'articulo' | 'sku' | 'gtin', qty: number | null = null) => {
+    const mergeRow = (row: any, by: 'articulo' | 'sku' | 'gtin', qty: number | null = null, compSig: string | null = null) => {
         if (!row?.marketplace_id || !row?.external_item_id) return;
         const k = `${row.marketplace_id}||${row.external_item_id}`;
         const existing = byKey.get(k);
         if (existing) {
             existing.matched_by.add(by);
             if (qty != null && existing.cantidad_requerida == null) existing.cantidad_requerida = qty;
+            if (compSig && !existing.components_signature) existing.components_signature = compSig;
             return;
         }
         byKey.set(k, {
@@ -274,13 +289,14 @@ export async function checkPublishDuplicates(
             precio_venta: row.precio_venta != null ? Number(row.precio_venta) : null,
             permalink: row.permalink ?? null,
             cantidad_requerida: qty,
+            components_signature: compSig,
             matched_by: new Set([by]),
         });
     };
 
     const baseCols = 'id, marketplace_id, external_item_id, titulo, status_externo, listing_type_id, tipo_publicacion, id_publicacion_padre, par_item_id, seller_sku, gtin, ean, precio_venta, permalink';
 
-    // Consulta A: por articulo_id mapeado
+    // Consulta A: por articulo_id mapeado (validando firma completa de componentes si es kit)
     if (input.articulo_id) {
         const { data } = await sb
             .from('publicaciones_externas')
@@ -290,13 +306,29 @@ export async function checkPublishDuplicates(
             .in('status_externo', ['active', 'paused', 'under_review'])
             .eq('external_variation_id', '0')
             .limit(40);
-        if (Array.isArray(data)) {
+        if (Array.isArray(data) && data.length > 0) {
+            const matchedPubIds = data.map((r: any) => r.id).filter(Boolean);
+            const { data: allComps } = matchedPubIds.length > 0
+                ? await sb
+                    .from('mapeo_publicacion_articulo')
+                    .select('publicacion_id, articulo_id, cantidad_requerida')
+                    .in('publicacion_id', matchedPubIds)
+                : { data: [] as any[] };
+            const dstCompsByPub = new Map<string, Array<{ articulo_id: string; cantidad_requerida: number }>>();
+            for (const mc of allComps || []) {
+                if (!dstCompsByPub.has(mc.publicacion_id)) dstCompsByPub.set(mc.publicacion_id, []);
+                dstCompsByPub.get(mc.publicacion_id)!.push({
+                    articulo_id: String(mc.articulo_id),
+                    cantidad_requerida: Math.max(1, Number(mc.cantidad_requerida || 1)),
+                });
+            }
             for (const row of data) {
-                const maps = Array.isArray(row.mapeo_publicacion_articulo)
+                const maps = dstCompsByPub.get(row.id) || (Array.isArray(row.mapeo_publicacion_articulo)
                     ? row.mapeo_publicacion_articulo
-                    : (row.mapeo_publicacion_articulo ? [row.mapeo_publicacion_articulo] : []);
+                    : (row.mapeo_publicacion_articulo ? [row.mapeo_publicacion_articulo] : []));
                 const m = maps.find((x: any) => x.articulo_id === input.articulo_id) || maps[0];
-                mergeRow(row, 'articulo', m?.cantidad_requerida != null ? Number(m.cantidad_requerida) : null);
+                const sig = normalizeCompSig(maps);
+                mergeRow(row, 'articulo', m?.cantidad_requerida != null ? Number(m.cantidad_requerida) : null, sig);
             }
         }
     }
@@ -383,7 +415,8 @@ export async function checkPublishDuplicates(
 
             let reason: MatchReason;
             if (r.matched_by.has('articulo')) {
-                if (rowQty != null && rowQty !== reqQty) {
+                const kitMismatch = Boolean(reqCompSig && r.components_signature && reqCompSig !== r.components_signature);
+                if (kitMismatch || (rowQty != null && rowQty !== reqQty)) {
                     reason = 'different_pack';
                 } else if (!sameLt) {
                     reason = 'different_listing_type';

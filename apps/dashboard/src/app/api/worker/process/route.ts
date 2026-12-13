@@ -13,6 +13,7 @@ import { runReconciliation } from '@gestor/sync/reconciliation';
 import { checkPublishDuplicates } from '@/lib/publish-duplicates';
 import { normalizeReplicationPolicies, syncReplicationBatchProgress } from '@/lib/replication-batch';
 import { getInternalAppUrl } from '@/lib/app-url';
+import { registrarAuditoria } from '@/lib/auditoria';
 import logger from '@/lib/logger';
 import axios from 'axios';
 
@@ -429,7 +430,7 @@ async function handleCatalogOptin(job: any, meli: MeliAdapter): Promise<{ done: 
         });
     } catch (optinErr: any) {
         const msg = String(optinErr?.message || optinErr || '');
-        const isTransient = /must be active|picture_download_pending|429|5\d\d|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+        const isTransient = /must be active|picture_download_pending|429|(?:\b(?:500|502|503|504)\b|status\s*code\s*5\d\d|http\s*5\d\d)|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
         if (isTransient) {
             throw optinErr;
         }
@@ -639,6 +640,20 @@ async function handleReplicateItem(
     const meta = (batchItem.metadata && typeof batchItem.metadata === 'object') ? batchItem.metadata : {};
 
     // 1. Verificación idempotente antes de llamar a MeLi
+    let sourceComponents: Array<{ articulo_id: string; cantidad_requerida: number }> = [];
+    if (batchItem.source_publicacion_id) {
+        const { data: srcComps } = await supabaseAdmin
+            .from('mapeo_publicacion_articulo')
+            .select('articulo_id, cantidad_requerida')
+            .eq('publicacion_id', batchItem.source_publicacion_id);
+        sourceComponents = (srcComps || [])
+            .filter((c: any) => Boolean(c?.articulo_id))
+            .map((c: any) => ({
+                articulo_id: String(c.articulo_id),
+                cantidad_requerida: Math.max(1, Number(c.cantidad_requerida || 1)),
+            }));
+    }
+
     if (!meta.force_duplicate) {
         const gtinList = meta.gtin && /^\d{8,14}$/.test(String(meta.gtin).trim()) ? [String(meta.gtin).trim()] : [];
         const dupMap = await checkPublishDuplicates(supabaseAdmin, {
@@ -648,6 +663,7 @@ async function handleReplicateItem(
             gtins: gtinList,
             listing_type_id: meta.listing_type_id || 'gold_special',
             cantidad_requerida: batchItem.cantidad_requerida || 1,
+            ...(sourceComponents.length > 0 ? { components: sourceComponents } : {}),
         });
         const dupStatus = dupMap[batch.target_marketplace_id];
         if (dupStatus?.level === 'exact') {
@@ -718,14 +734,24 @@ async function handleReplicateItem(
         publishBody.price_override = Number(meta.source_price);
     }
 
-    if (policies.catalog_policy === 'traditional_only') {
+    const overrides = (meta.overrides && typeof meta.overrides === 'object') ? meta.overrides : null;
+    const approvedCatalogId = (
+        overrides?.catalog_decision === 'approve' && overrides?.approved_catalog_product_id
+            ? String(overrides.approved_catalog_product_id).trim()
+            : null
+    ) || (meta.approved_catalog_product_id ? String(meta.approved_catalog_product_id).trim() : null);
+
+    const catalogBlockedByDecision = policies.catalog_policy === 'traditional_only'
+        || overrides?.skip_catalog === true
+        || overrides?.catalog_decision === 'discard';
+
+    if (!catalogBlockedByDecision && approvedCatalogId) {
+        publishBody.catalog_product_id = approvedCatalogId;
+        publishBody.catalog_listing = true;
+        publishBody.auto_search_catalog = false;
+    } else {
         publishBody.catalog_listing = false;
         publishBody.auto_search_catalog = false;
-    } else if (meta.effective_catalog_product_id) {
-        publishBody.catalog_product_id = meta.effective_catalog_product_id;
-        publishBody.catalog_listing = true;
-    } else {
-        publishBody.auto_search_catalog = true;
     }
 
     if (policies.title_policy === 'keep_source' && batchItem.source_title) {
@@ -740,7 +766,6 @@ async function handleReplicateItem(
     }
 
     // Overrides explícitos aprobados por el operador + preservación exacta de SELLER_SKU origen
-    const overrides = (meta.overrides && typeof meta.overrides === 'object') ? meta.overrides : null;
     const attrOverrides: Array<{ id: string; value_name?: string; value_id?: string }> = Array.isArray(overrides?.attribute_overrides)
         ? overrides.attribute_overrides.map((a: any) => ({ ...a }))
         : [];
@@ -954,8 +979,74 @@ async function handleSyncSellerSku(job: any, meli: MeliAdapter): Promise<void> {
     if (dbErr) throw new Error(`Error actualizando seller_sku local: ${dbErr.message}`);
 }
 
+async function handleCloseDeleteListingPair(job: any, meli: MeliAdapter): Promise<void> {
+    const {
+        marketplace_id,
+        traditional_item_id = null,
+        catalog_item_id = null,
+        reason = 'Cierre y eliminación controlada de par tradicional/catálogo',
+    } = job.payload || {};
+
+    if (!marketplace_id || (!traditional_item_id && !catalog_item_id)) {
+        throw new Error('close_delete_listing_pair requiere marketplace_id y al menos un item_id');
+    }
+
+    const processedIds: string[] = [];
+
+    // Orden estricto MeLi: 1.º cerrar y eliminar la tradicional asociada, 2.º la de catálogo.
+    if (traditional_item_id) {
+        await (meli as any).closeAndDeleteListing(marketplace_id, String(traditional_item_id).trim());
+        processedIds.push(String(traditional_item_id).trim());
+        if (catalog_item_id) {
+            await new Promise(r => setTimeout(r, 800));
+        }
+    }
+
+    if (catalog_item_id) {
+        await (meli as any).closeAndDeleteListing(marketplace_id, String(catalog_item_id).trim());
+        processedIds.push(String(catalog_item_id).trim());
+    }
+
+    const { data: updatedPubs } = await supabaseAdmin
+        .from('publicaciones_externas')
+        .update({
+            status_externo: 'closed',
+            stock_publicado: 0,
+            actualizado_el: new Date().toISOString(),
+        })
+        .eq('marketplace_id', marketplace_id)
+        .in('external_item_id', processedIds)
+        .select('id, external_item_id');
+
+    for (const p of updatedPubs || []) {
+        await registrarAuditoria(p.id, 'publicacion', 'cerrada_eliminada_controlada', {
+            reason,
+            traditional_item_id,
+            catalog_item_id,
+        });
+    }
+}
+
 async function markReplicateItemFailedOnJobExhausted(job: any, errMsg: string): Promise<void> {
     if (job?.type === 'catalog_optin' && job?.payload?.item_id) {
+        if (job.payload?.pause_after_optin && job.payload?.marketplace_id) {
+            try {
+                const meli = new MeliAdapter();
+                if (job.payload?.zero_stock_after_optin) {
+                    try { await meli.updateStock(job.payload.marketplace_id, [{ itemId: job.payload.item_id, quantity: 0 }]); } catch { /* best-effort */ }
+                }
+                try { await meli.pauseListing(job.payload.marketplace_id, job.payload.item_id); } catch { /* best-effort */ }
+                await supabaseAdmin
+                    .from('publicaciones_externas')
+                    .update({
+                        status_externo: 'paused',
+                        ...(job.payload?.zero_stock_after_optin ? { stock_publicado: 0 } : {}),
+                        actualizado_el: new Date().toISOString(),
+                    })
+                    .eq('marketplace_id', job.payload.marketplace_id)
+                    .eq('external_item_id', job.payload.item_id);
+            } catch { /* no bloqueante */ }
+        }
         try {
             const { data: rbRows } = await supabaseAdmin
                 .from('replication_batch_items')
@@ -1055,6 +1146,9 @@ resume = await handleCatalogOptin(job, meli);
 break;
 case 'sync_seller_sku':
 await handleSyncSellerSku(job, meli);
+break;
+case 'close_delete_listing_pair':
+await handleCloseDeleteListingPair(job, meli);
 break;
 default:
 throw new Error(`Tipo de job no soportado: ${job.type}`);
@@ -1471,7 +1565,11 @@ const { data: pub } = await supabaseAdmin
 .eq('id', publicacion_id)
 .single();
 if (!pub) return;
-await meli.updatePrice(pub.marketplace_id, [{ itemId: pub.external_item_id, price: pub.precio_venta }]);
+const results = await meli.updatePrice(pub.marketplace_id, [{ itemId: pub.external_item_id, price: pub.precio_venta }]);
+const errItem = Array.isArray(results) ? results.find((r: any) => r.status === 'error') : null;
+if (errItem) {
+  throw new Error(`MeLi updatePrice ${pub.external_item_id} falló: ${typeof errItem.error === 'object' ? JSON.stringify(errItem.error) : errItem.error}`);
+}
 }
 
 async function handleSyncStockMapped(job: any, meli: MeliAdapter) {
@@ -1588,12 +1686,12 @@ throw err;
 if (finalStock > 0 && pub.status_externo === 'paused') {
 try {
 await meli.activateListing(pub.marketplace_id, pub.external_item_id);
-await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'active' }).eq('id', pub.id);
+await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'active', actualizado_el: new Date().toISOString() }).eq('id', pub.id);
 } catch (_) {}
-} else if (finalStock === 0 && pub.status_externo === 'active' && !variationId) {
+} else if (finalStock === 0 && pub.status_externo !== 'paused' && !variationId) {
 try {
 await meli.pauseListing(pub.marketplace_id, pub.external_item_id);
-await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'paused' }).eq('id', pub.id);
+await supabaseAdmin.from('publicaciones_externas').update({ status_externo: 'paused', stock_publicado: 0, actualizado_el: new Date().toISOString() }).eq('id', pub.id);
 } catch (_) {}
 }
 }

@@ -82,6 +82,7 @@ export async function POST(req: NextRequest) {
 
         const pubRows = pubs || [];
         const mapByPub = new Map<string, any>();
+        const compsByPub = new Map<string, Array<{ articulo_id: string; cantidad_requerida: number }>>();
         const stateByPub = new Map<string, any>(
             (stateRows || []).map((r: any) => [r.source_publicacion_id, r]),
         );
@@ -92,7 +93,14 @@ export async function POST(req: NextRequest) {
         const artIds: string[] = [];
         for (const m of maps || []) {
             if (!mapByPub.has(m.publicacion_id)) mapByPub.set(m.publicacion_id, m);
-            if (m.articulo_id) artIds.push(m.articulo_id);
+            if (m.articulo_id) {
+                artIds.push(m.articulo_id);
+                if (!compsByPub.has(m.publicacion_id)) compsByPub.set(m.publicacion_id, []);
+                compsByPub.get(m.publicacion_id)!.push({
+                    articulo_id: String(m.articulo_id),
+                    cantidad_requerida: Math.max(1, Number(m.cantidad_requerida || 1)),
+                });
+            }
         }
 
         const itemIds = pubRows.map((p: any) => p.external_item_id).filter(Boolean);
@@ -205,14 +213,31 @@ export async function POST(req: NextRequest) {
             const parsedGtin = normalizeGtins(rawGtin);
             const effectiveGtin = parsedGtin.joined || null;
             const effectiveCatId = String(ov.category_id || p.category_id || '').trim() || null;
-            const effectiveCatalogId = ov.skip_catalog ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null);
+            const catalogDecision: 'approve' | 'discard' | null =
+                ov.catalog_decision === 'approve' || ov.catalog_decision === 'discard'
+                    ? ov.catalog_decision
+                    : (ov.skip_catalog ? 'discard' : null);
+            const approvedCatalogId = catalogDecision === 'approve' && ov.approved_catalog_product_id
+                ? String(ov.approved_catalog_product_id).trim()
+                : null;
+            const effectiveCatalogId = catalogDecision === 'discard'
+                ? null
+                : (approvedCatalogId || p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null);
             const variationsCount = varCountByItem.get(p.external_item_id) || 0;
             const brand = String(ov.brand || p.brand || art?.marca || '').trim() || null;
+            const pubComps = compsByPub.get(p.id) || [];
 
             const warnings: string[] = [];
             const blockers: string[] = [];
             if (hasOverrides) {
                 warnings.push('Tiene ajustes aprobados solo para replicación.');
+            }
+            if (policies.catalog_policy === 'validated_catalog' && !catalogDecision) {
+                warnings.push(
+                    effectiveCatalogId
+                        ? `Catálogo candidato (${effectiveCatalogId}) aún sin aprobar/descartar; si no lo validas en "Validar catálogos", nacerá solo tradicional.`
+                        : 'Catálogo aún no validado; si deseas intentar catálogo o descartarlo, usa "Validar catálogos".',
+                );
             }
 
             // Duplicado en destino
@@ -223,6 +248,7 @@ export async function POST(req: NextRequest) {
                 gtins: parsedGtin.list,
                 listing_type_id: p.listing_type_id || 'gold_special',
                 cantidad_requerida: packQty,
+                ...(pubComps.length > 0 ? { components: pubComps } : {}),
             });
             const dup = dupMap[targetId];
             if (dup?.level === 'exact') {
@@ -342,6 +368,8 @@ export async function POST(req: NextRequest) {
                 effective_gtin: effectiveGtin,
                 has_overrides: hasOverrides,
                 effective_catalog_product_id: effectiveCatalogId,
+                catalog_decision: catalogDecision,
+                approved_catalog_product_id: approvedCatalogId,
                 variations_count: variationsCount,
                 source_price: sourcePrice,
                 target_price: targetPrice,

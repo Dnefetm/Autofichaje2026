@@ -91,7 +91,7 @@ export async function GET(req: NextRequest) {
                 if (m.articulo_id) artIds.push(m.articulo_id);
             }
 
-            const [{ data: invRows }, { data: childRows }, { data: varRows }] = await Promise.all([
+            const [{ data: invRows }, { data: childRows }, { data: varRows }, { data: stateRows }] = await Promise.all([
                 artIds.length > 0
                     ? supabaseAdmin
                         .from('inventory_snapshot')
@@ -116,6 +116,13 @@ export async function GET(req: NextRequest) {
                         .neq('external_variation_id', '0')
                         .neq('status_externo', 'closed')
                     : Promise.resolve({ data: [] as any[] }),
+                targetId && pubIds.length > 0
+                    ? supabaseAdmin
+                        .from('replication_item_state')
+                        .select('source_publicacion_id, overrides_json')
+                        .eq('target_marketplace_id', targetId)
+                        .in('source_publicacion_id', pubIds)
+                    : Promise.resolve({ data: [] as any[] }),
             ]);
 
             const invBySku = new Map<string, number>();
@@ -133,12 +140,23 @@ export async function GET(req: NextRequest) {
             for (const v of varRows || []) {
                 varCountByItem.set(v.external_item_id, (varCountByItem.get(v.external_item_id) || 0) + 1);
             }
+            const stateByPub = new Map<string, any>();
+            for (const s of stateRows || []) {
+                stateByPub.set(s.source_publicacion_id, s.overrides_json || {});
+            }
 
             const items = rows.map((p: any) => {
                 const m = mapByPub.get(p.id);
+                const ov = stateByPub.get(p.id) || {};
                 const art = m?.articulos ? (Array.isArray(m.articulos) ? m.articulos[0] : m.articulos) : null;
                 const rawSku = (p.seller_custom_field || p.seller_sku || '').trim();
                 const cleanSku = rawSku && !/^[0-9a-f]{8}$/i.test(rawSku) ? rawSku : null;
+                const catalogDecision = ov?.catalog_decision === 'approve' || ov?.catalog_decision === 'discard'
+                    ? ov.catalog_decision
+                    : (ov?.skip_catalog ? 'discard' : null);
+                const approvedCatalogId = catalogDecision === 'approve' && ov?.approved_catalog_product_id
+                    ? String(ov.approved_catalog_product_id).trim()
+                    : null;
                 return {
                     publicacion_id: p.id,
                     external_item_id: p.external_item_id,
@@ -167,6 +185,8 @@ export async function GET(req: NextRequest) {
                     articulo_codigo_universal: art?.codigo_universal ?? null,
                     articulo_codigo_sat: art?.codigo_sat ?? null,
                     local_stock: m?.articulo_id ? (invBySku.get(m.articulo_id) ?? 0) : null,
+                    catalog_decision: catalogDecision,
+                    approved_catalog_product_id: approvedCatalogId,
                     total_count: rows.length,
                 };
             });

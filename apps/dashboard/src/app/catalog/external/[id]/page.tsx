@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils';
 import MappingModal from '@/components/mapping-modal';
 import PricingAuditCard from './pricing-audit-card';
 import { FiscalVitrinaCard } from './fiscal-vitrina-card';
+import { LinkedConditionsCard } from './linked-conditions-card';
 import { PublishPanel } from '@/components/publish-panel';
 import { Switch } from '@/components/ui/switch';
 import { InlineField } from '@/components/ui/inline-field';
@@ -1363,6 +1364,9 @@ export default function PublicacionDetailPage({ params }: { params: Promise<{ id
                                 await refreshMapeos();
                             }}
                         />
+
+                        {/* Condiciones de venta enlazadas (mismo user_product_id) */}
+                        <LinkedConditionsCard publicacionId={id} />
 
                         {/* Características secundarias (editables) */}
                         {!isCatalogPub && secondaryFields.length > 0 && (
