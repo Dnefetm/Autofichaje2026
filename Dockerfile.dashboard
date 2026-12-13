@@ -22,17 +22,11 @@ COPY packages/adapters ./packages/adapters
 COPY packages/shared ./packages/shared
 COPY packages/sync ./packages/sync
 
-# NEXT_PUBLIC_* reales en tiempo de compilación (se embeben en el bundle cliente).
+# Solo los NEXT_PUBLIC_* embebidos en el bundle cliente durante next build (agnóstico de dominio).
 ARG NEXT_PUBLIC_SUPABASE_URL
 ARG NEXT_PUBLIC_SUPABASE_ANON_KEY
-ARG NEXT_PUBLIC_APP_URL
-ARG NEXT_PUBLIC_SITE_URL
-ARG NEXT_PUBLIC_MELI_APP_ID
 ENV NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
 ENV NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY}
-ENV NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL}
-ENV NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL}
-ENV NEXT_PUBLIC_MELI_APP_ID=${NEXT_PUBLIC_MELI_APP_ID}
 
 # Fallbacks solo para build (Docker ARG se inyecta en RUN sin persistir en ENV de runtime).
 ARG SUPABASE_URL=https://build-placeholder.supabase.co

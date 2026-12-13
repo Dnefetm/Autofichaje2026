@@ -32,15 +32,12 @@ jobs:
         env:
           S_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           S_ANON: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-          S_APP: ${{ secrets.NEXT_PUBLIC_APP_URL }}
-          S_SITE: ${{ secrets.NEXT_PUBLIC_SITE_URL }}
-          S_MELI: ${{ secrets.NEXT_PUBLIC_MELI_APP_ID }}
         run: |
-          if [ -n "$S_URL" ] && [ -n "$S_ANON" ] && [ -n "$S_APP" ] && [ -n "$S_SITE" ] && [ -n "$S_MELI" ]; then
+          if [ -n "$S_URL" ] && [ -n "$S_ANON" ]; then
             echo "has_real_public_env=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_real_public_env=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Faltan uno o más secrets NEXT_PUBLIC_* (NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, NEXT_PUBLIC_APP_URL, NEXT_PUBLIC_SITE_URL, NEXT_PUBLIC_MELI_APP_ID). Se ejecutará build + smoke-test con placeholders SIN publicar imagen con placeholders en GHCR."
+            echo "::notice::Faltan uno o ambos secrets de build cliente (NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY). Se ejecutará build + smoke-test con placeholders SIN publicar imagen con placeholders en GHCR."
           fi
 
       - name: Build local Docker image for smoke test
@@ -56,9 +53,6 @@ jobs:
           build-args: |
             NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co' }}
             NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key' }}
-            NEXT_PUBLIC_APP_URL=${{ secrets.NEXT_PUBLIC_APP_URL || 'http://127.0.0.1:3000' }}
-            NEXT_PUBLIC_SITE_URL=${{ secrets.NEXT_PUBLIC_SITE_URL || 'http://127.0.0.1:3000' }}
-            NEXT_PUBLIC_MELI_APP_ID=${{ secrets.NEXT_PUBLIC_MELI_APP_ID || '0000000000' }}
 
       - name: Smoke test container (/api/health)
         env:
@@ -121,6 +115,3 @@ jobs:
           build-args: |
             NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
             NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-            NEXT_PUBLIC_APP_URL=${{ secrets.NEXT_PUBLIC_APP_URL }}
-            NEXT_PUBLIC_SITE_URL=${{ secrets.NEXT_PUBLIC_SITE_URL }}
-            NEXT_PUBLIC_MELI_APP_ID=${{ secrets.NEXT_PUBLIC_MELI_APP_ID }}
