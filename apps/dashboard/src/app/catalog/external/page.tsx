@@ -6,7 +6,7 @@ import { supabase } from '@/lib/supabase';
 import {
     Search, RefreshCw, AlertCircle, CheckCircle2, Link2,
     SlidersHorizontal, ExternalLink, MoreVertical, Truck,
-    ChevronDown, ChevronRight, Package, Layers, Clock, Send, Copy, X
+    ChevronDown, ChevronRight, Package, Layers, Clock, Send, Copy, X, Scale
 } from 'lucide-react';
 import Link from 'next/link';
 import MappingModal from '@/components/mapping-modal';
@@ -1427,6 +1427,13 @@ export default function VirtualCatalogPage() {
                                 className="touch-target inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors px-3 py-2 text-sm bg-[var(--surface)] text-[var(--err)] border border-[var(--err)]/30 hover:bg-[var(--err)]/10"
                             >
                                 <AlertCircle className="w-4 h-4 text-[var(--err)]" /> Urgencia Precios
+                            </Link>
+                            <Link
+                                href="/catalog/external/sobrepeso"
+                                className="touch-target inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors px-3 py-2 text-sm bg-[var(--surface)] text-amber-500 border border-amber-500/30 hover:bg-amber-500/10"
+                                title="Detector en vivo de publicaciones con peso o medidas infladas por MeLi"
+                            >
+                                <Scale className="w-4 h-4 text-amber-500" /> Sobrepeso MeLi
                             </Link>
                             <Link
                                 href="/catalog/external/en-revision"

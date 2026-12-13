@@ -6,6 +6,35 @@ import { checkRateLimit } from '@gestor/shared/lib/rate-limiter';
 import logger from '@gestor/shared/lib/logger';
 import { getValidAccessToken, refreshMeliTokenAtomic } from '@gestor/shared/lib/meli-token';
 
+export interface MeliPackageSnapshot {
+    id: string;
+    status: string;
+    catalog_listing: boolean;
+    catalog_product_id: string | null;
+    logistic_type: string | null;
+    free_shipping: boolean;
+    shipping_tags: string[];
+    date_created: string | null;
+    last_updated: string | null;
+    seller_package: {
+        height_cm: number | null;
+        width_cm: number | null;
+        length_cm: number | null;
+        weight_g: number | null;
+        type_id: string | null;
+        type_name: string | null;
+    };
+    meli_measured: {
+        height_cm: number | null;
+        width_cm: number | null;
+        length_cm: number | null;
+        weight_g: number | null;
+        data_source: string | null;
+    };
+    volumetric_weight_g: number | null;
+    billable_weight_g: number | null;
+}
+
 /**
  * Clasifica el tipo de publicación de MeLi a partir de los datos de la API.
  * Tipos: 'tradicional' | 'catalogo' | 'tradicional_derivada' | 'catalogo_derivada'
@@ -2428,6 +2457,158 @@ export class MeliAdapter implements MarketplaceAdapter {
             ...(products_families.length > 0 ? { products_families } : {}),
             domain_id,
         };
+    }
+
+    /**
+     * getItemsPackageAttributesBatch — MultiGET por bloques de 20 con concurrencia 3
+     * usando include_attributes=all para leer SELLER_PACKAGE_* y PACKAGE_* (medición física MeLi).
+     */
+    async getItemsPackageAttributesBatch(accountId: string, itemIds: string[]): Promise<Map<string, MeliPackageSnapshot>> {
+        const result = new Map<string, MeliPackageSnapshot>();
+        const uniqueIds = Array.from(new Set(itemIds.map((id) => String(id || '').trim()).filter(Boolean)));
+        if (uniqueIds.length === 0) return result;
+
+        const accessToken = await this.getAccessToken(accountId);
+        const chunks: string[][] = [];
+        for (let i = 0; i < uniqueIds.length; i += 20) {
+            chunks.push(uniqueIds.slice(i, i + 20));
+        }
+
+        const parseDimCm = (attr: any): number | null => {
+            if (!attr) return null;
+            const st = attr.value_struct;
+            if (st && st.number != null && Number.isFinite(Number(st.number))) {
+                const n = Number(st.number);
+                const u = String(st.unit || 'cm').trim().toLowerCase();
+                if (u === 'mm') return Math.round((n / 10) * 100) / 100;
+                if (u === 'm') return Math.round(n * 100 * 100) / 100;
+                if (u === '"' || u === 'in') return Math.round(n * 2.54 * 100) / 100;
+                if (u === 'ft') return Math.round(n * 30.48 * 100) / 100;
+                return n;
+            }
+            const raw = String(attr.value_name || '').trim();
+            const m = raw.match(/(-?\d+(?:\.\d+)?)\s*(mm|cm|m|ft|in|")?/i);
+            if (!m) return null;
+            const n = Number(m[1]);
+            if (!Number.isFinite(n)) return null;
+            const u = (m[2] || 'cm').toLowerCase();
+            if (u === 'mm') return Math.round((n / 10) * 100) / 100;
+            if (u === 'm') return Math.round(n * 100 * 100) / 100;
+            if (u === '"' || u === 'in') return Math.round(n * 2.54 * 100) / 100;
+            if (u === 'ft') return Math.round(n * 30.48 * 100) / 100;
+            return n;
+        };
+
+        const parseWeightG = (attr: any): number | null => {
+            if (!attr) return null;
+            const st = attr.value_struct;
+            if (st && st.number != null && Number.isFinite(Number(st.number))) {
+                const n = Number(st.number);
+                const u = String(st.unit || 'g').trim().toLowerCase();
+                if (u === 'kg') return Math.round(n * 1000);
+                if (u === 'mg') return Math.round(n / 1000);
+                if (u === 'lb') return Math.round(n * 453.592);
+                if (u === 'oz') return Math.round(n * 28.3495);
+                return Math.round(n);
+            }
+            const raw = String(attr.value_name || '').trim();
+            const m = raw.match(/(-?\d+(?:\.\d+)?)\s*(kg|mg|g|lb|oz)?/i);
+            if (!m) return null;
+            const n = Number(m[1]);
+            if (!Number.isFinite(n)) return null;
+            const u = (m[2] || 'g').toLowerCase();
+            if (u === 'kg') return Math.round(n * 1000);
+            if (u === 'mg') return Math.round(n / 1000);
+            if (u === 'lb') return Math.round(n * 453.592);
+            if (u === 'oz') return Math.round(n * 28.3495);
+            return Math.round(n);
+        };
+
+        const fetchChunk = async (chunk: string[]): Promise<any[]> => {
+            const url = `https://api.mercadolibre.com/items?ids=${chunk.join(',')}&include_attributes=all`;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const resp = await axios.get(url, {
+                        headers: { Authorization: `Bearer ${accessToken}` },
+                        timeout: 12000,
+                    });
+                    return Array.isArray(resp.data) ? resp.data : [];
+                } catch (err: any) {
+                    const status = err?.response?.status;
+                    if (attempt === 0 && (status === 429 || (status != null && status >= 500) || !status)) {
+                        await new Promise((r) => setTimeout(r, 600));
+                        continue;
+                    }
+                    logger.warn({ accountId, chunkSize: chunk.length, status, error: err?.message }, 'getItemsPackageAttributesBatch chunk falló');
+                    return [];
+                }
+            }
+            return [];
+        };
+
+        for (let i = 0; i < chunks.length; i += 3) {
+            const wave = chunks.slice(i, i + 3);
+            const waveRes = await Promise.all(wave.map(fetchChunk));
+            for (const entry of waveRes.flat()) {
+                if (entry?.code !== 200 || !entry?.body?.id) continue;
+                const item = entry.body;
+                const attrMap = new Map<string, any>();
+                for (const a of (item.attributes || [])) {
+                    if (a?.id) attrMap.set(a.id, a);
+                }
+                const spH = parseDimCm(attrMap.get('SELLER_PACKAGE_HEIGHT'));
+                const spW = parseDimCm(attrMap.get('SELLER_PACKAGE_WIDTH'));
+                const spL = parseDimCm(attrMap.get('SELLER_PACKAGE_LENGTH'));
+                const spG = parseWeightG(attrMap.get('SELLER_PACKAGE_WEIGHT'));
+                const spType = attrMap.get('SELLER_PACKAGE_TYPE');
+
+                const mH = parseDimCm(attrMap.get('PACKAGE_HEIGHT'));
+                const mW = parseDimCm(attrMap.get('PACKAGE_WIDTH'));
+                const mL = parseDimCm(attrMap.get('PACKAGE_LENGTH'));
+                const mG = parseWeightG(attrMap.get('PACKAGE_WEIGHT'));
+                const mSrc = attrMap.get('PACKAGE_DATA_SOURCE')?.value_name ?? null;
+
+                const volumetric_weight_g =
+                    spH != null && spW != null && spL != null && spH > 0 && spW > 0 && spL > 0
+                        ? Math.round((spH * spW * spL) / 5)
+                        : null;
+                const billable_weight_g =
+                    spG != null || volumetric_weight_g != null
+                        ? Math.max(spG ?? 0, volumetric_weight_g ?? 0)
+                        : null;
+
+                result.set(item.id, {
+                    id: item.id,
+                    status: item.status || '',
+                    catalog_listing: item.catalog_listing === true || item.listing_type_id === 'gold_product_page',
+                    catalog_product_id: item.catalog_product_id || null,
+                    logistic_type: item.shipping?.logistic_type || null,
+                    free_shipping: Boolean(item.shipping?.free_shipping),
+                    shipping_tags: Array.isArray(item.shipping?.tags) ? item.shipping.tags : [],
+                    date_created: item.date_created || null,
+                    last_updated: item.last_updated || null,
+                    seller_package: {
+                        height_cm: spH,
+                        width_cm: spW,
+                        length_cm: spL,
+                        weight_g: spG,
+                        type_id: spType?.value_id != null ? String(spType.value_id) : null,
+                        type_name: spType?.value_name ? String(spType.value_name) : null,
+                    },
+                    meli_measured: {
+                        height_cm: mH,
+                        width_cm: mW,
+                        length_cm: mL,
+                        weight_g: mG,
+                        data_source: mSrc,
+                    },
+                    volumetric_weight_g,
+                    billable_weight_g,
+                });
+            }
+        }
+
+        return result;
     }
 
     async refreshToken(accountId: string): Promise<void> {

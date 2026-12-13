@@ -205,7 +205,7 @@ export async function POST(req: NextRequest) {
             listing_type_id = 'gold_special',
             dry_run = false,
             force_duplicate = false,
-            attribute_overrides = [] as Array<{ id: string; value_name?: string; value_id?: string }>,
+            attribute_overrides = [] as Array<{ id: string; value_name?: string; value_id?: string; value_struct?: { number: number; unit: string } }>,
             family_name_override = null as string | null,
             price_override = null as number | null,
             description_override = null as string | null,
@@ -287,6 +287,7 @@ export async function POST(req: NextRequest) {
                 const pkgLengthCm = parseNum(attrVal('SELLER_PACKAGE_LENGTH'));
                 const pkgWidthCm  = parseNum(attrVal('SELLER_PACKAGE_WIDTH'));
                 const pkgHeightCm = parseNum(attrVal('SELLER_PACKAGE_HEIGHT'));
+                const srcPkgTypeAttr = sourceItem.attributes?.find((a: any) => a.id === 'SELLER_PACKAGE_TYPE');
                 // Fotos de la vidriera origen, preservando máxima calidad (-O.jpg) y el id oficial de MeLi
                 // para reutilizarlas (evita re-descargar/re-subir en copia de condición).
                 const sourcePics = (sourceItem.pictures || [])
@@ -306,6 +307,8 @@ export async function POST(req: NextRequest) {
                     largo_cm:           dims?.length ?? pkgLengthCm,
                     ancho_cm:           dims?.width ?? pkgWidthCm,
                     alto_cm:            dims?.height ?? pkgHeightCm,
+                    package_type_id:    srcPkgTypeAttr?.value_id != null ? String(srcPkgTypeAttr.value_id) : null,
+                    package_type_name:  srcPkgTypeAttr?.value_name ? String(srcPkgTypeAttr.value_name).trim() : null,
                     pictures:           sourcePics.map((p: any) => p.url),
                     picture_ids:        sourcePics.map((p: any) => p.id),
                     price:              sourceItem.price ?? null,
@@ -1170,7 +1173,7 @@ export async function POST(req: NextRequest) {
         };
 
         // -- 7. Construir attributes[] usando datos resueltos (ficha → artículo) -
-        const attributes: Array<{ id: string; value_name?: string; value_id?: string }> = [];
+        const attributes: Array<{ id: string; value_name?: string; value_id?: string; value_struct?: { number: number; unit: string } }> = [];
 
         if (resolved.marca)            attributes.push({ id: 'BRAND',  value_name: resolved.marca });
         if (resolved.modelo)           attributes.push({ id: 'MODEL',  value_name: resolved.modelo });
@@ -1291,26 +1294,87 @@ export async function POST(req: NextRequest) {
             }
         }
 
-        // Dimensiones del paquete — prioridad ficha, fallback artículo
+        // Dimensiones del paquete — prioridad ficha > manual > vidriera origen > artículo (multiplicando packs/kits si cae a artículo)
         const categoryAttrIds = new Set((attrInfo.raw || []).map((a: any) => a.id));
         const sellerPackageOmitidos: string[] = [];
 
-        const maybePushPackage = (id: string, value_name: string, hasValue: boolean) => {
-            if (!hasValue) return;
+        const hasExplicitSourcePeso =
+            fichaData?.peso_kg != null ||
+            (manual_product?.peso_kg != null && manual_product?.peso_kg !== '' && !isNaN(Number(manual_product.peso_kg))) ||
+            sourceData?.peso_kg != null;
+
+        let effectivePesoKg: number | null = resolved.peso_kg != null && !isNaN(Number(resolved.peso_kg))
+            ? Number(resolved.peso_kg)
+            : null;
+        let pesoFuente = fichaData?.peso_kg != null
+            ? 'ficha_tecnica'
+            : (manual_product?.peso_kg != null && manual_product?.peso_kg !== ''
+                ? 'manual'
+                : (sourceData?.peso_kg != null ? 'vidriera_origen' : (effectivePesoKg != null ? 'articulo' : 'sin_dato')));
+
+        if (!hasExplicitSourcePeso) {
+            if (sourceKitComponents.length > 1) {
+                const kitIds = Array.from(new Set(sourceKitComponents.map((c) => c.articulo_id)));
+                const { data: kitArts } = await supabaseAdmin
+                    .from('articulos')
+                    .select('articulo_id, peso_kg')
+                    .in('articulo_id', kitIds);
+                const weightById = new Map<string, number>();
+                for (const ka of (kitArts || [])) {
+                    if (ka?.articulo_id && ka?.peso_kg != null && Number(ka.peso_kg) > 0) {
+                        weightById.set(String(ka.articulo_id), Number(ka.peso_kg));
+                    }
+                }
+                let kitSumKg = 0;
+                let allComponentsHaveWeight = true;
+                for (const comp of sourceKitComponents) {
+                    const w = weightById.get(comp.articulo_id);
+                    if (w == null) {
+                        allComponentsHaveWeight = false;
+                        continue;
+                    }
+                    kitSumKg += w * comp.cantidad_requerida;
+                }
+                if (kitSumKg > 0 && (allComponentsHaveWeight || effectivePesoKg == null || kitSumKg > effectivePesoKg)) {
+                    effectivePesoKg = kitSumKg;
+                    pesoFuente = 'articulo_kit_sum';
+                }
+            } else if (effectivePackQty > 1 && articulo?.peso_kg != null && Number(articulo.peso_kg) > 0) {
+                effectivePesoKg = Number(articulo.peso_kg) * effectivePackQty;
+                pesoFuente = `articulo_pack_x${effectivePackQty}`;
+            }
+        }
+
+        let pushedAnySellerPkg = false;
+        const maybePushPackage = (id: string, rawNum: number | null | undefined, unit: 'cm' | 'g') => {
+            if (rawNum == null || !Number.isFinite(Number(rawNum)) || Number(rawNum) <= 0) return;
+            const rounded = Math.round(Number(rawNum));
+            if (rounded <= 0) return;
             if (categoryAttrIds.has(id)) {
-                attributes.push({ id, value_name });
+                attributes.push({
+                    id,
+                    value_name: `${rounded} ${unit}`,
+                    value_struct: { number: rounded, unit },
+                });
+                pushedAnySellerPkg = true;
             } else {
                 sellerPackageOmitidos.push(`${id} (no requerido por ${category_id})`);
             }
         };
 
-        // MeLi exige strings numéricos PUROS (sin "cm"/"g"): altura/ancho/largo en cm, peso en gramos enteros.
-        // MeLi exige el formato "número + unidad" para SELLER_PACKAGE_* (cause_id 5402):
-        // dimensiones en "cm" enteros y peso en "g" enteros. Ej.: "10 cm", "100 g".
-        maybePushPackage('SELLER_PACKAGE_HEIGHT', `${Math.round(resolved.alto_cm  ?? 0)} cm`, !!resolved.alto_cm);
-        maybePushPackage('SELLER_PACKAGE_WIDTH',  `${Math.round(resolved.ancho_cm ?? 0)} cm`, !!resolved.ancho_cm);
-        maybePushPackage('SELLER_PACKAGE_LENGTH', `${Math.round(resolved.largo_cm ?? 0)} cm`, !!resolved.largo_cm);
-        maybePushPackage('SELLER_PACKAGE_WEIGHT', `${Math.round((resolved.peso_kg ?? 0) * 1000)} g`, !!resolved.peso_kg);
+        // MeLi exige enteros en cm/g (cause_id 5402) con value_name + value_struct ({ number, unit }).
+        maybePushPackage('SELLER_PACKAGE_HEIGHT', resolved.alto_cm, 'cm');
+        maybePushPackage('SELLER_PACKAGE_WIDTH',  resolved.ancho_cm, 'cm');
+        maybePushPackage('SELLER_PACKAGE_LENGTH', resolved.largo_cm, 'cm');
+        maybePushPackage('SELLER_PACKAGE_WEIGHT', effectivePesoKg != null ? effectivePesoKg * 1000 : null, 'g');
+
+        let sellerPackageTypeEnviado: { value_id: string; value_name: string } | null = null;
+        if (pushedAnySellerPkg && !attributes.some((a) => a.id === 'SELLER_PACKAGE_TYPE')) {
+            const pkgTypeId = sourceData?.package_type_id || '47115156';
+            const pkgTypeName = sourceData?.package_type_name || 'Con embalaje adicional';
+            attributes.push({ id: 'SELLER_PACKAGE_TYPE', value_id: pkgTypeId, value_name: pkgTypeName });
+            sellerPackageTypeEnviado = { value_id: pkgTypeId, value_name: pkgTypeName };
+        }
 
         // Formato de venta (Unidad / Pack) y unidades por pack si la categoría los soporta
         const upsertPreAttr = (attrObj: { id: string; value_id?: string; value_name?: string }) => {
@@ -1421,11 +1485,12 @@ export async function POST(req: NextRequest) {
 
         trace.paso_7_attributes_mapeados = attributes;
         trace.paso_7_package_dimensions = {
-            SELLER_PACKAGE_HEIGHT: resolved.alto_cm  != null ? `${Math.round(resolved.alto_cm)} cm`             : null,
-            SELLER_PACKAGE_WIDTH:  resolved.ancho_cm != null ? `${Math.round(resolved.ancho_cm)} cm`            : null,
-            SELLER_PACKAGE_LENGTH: resolved.largo_cm != null ? `${Math.round(resolved.largo_cm)} cm`            : null,
-            SELLER_PACKAGE_WEIGHT: resolved.peso_kg  != null ? `${Math.round(resolved.peso_kg * 1000)} g`       : null,
-            fuente:                fichaData ? 'ficha_tecnica' : 'articulo',
+            SELLER_PACKAGE_HEIGHT: resolved.alto_cm  != null && Number(resolved.alto_cm) > 0  ? `${Math.round(Number(resolved.alto_cm))} cm`  : null,
+            SELLER_PACKAGE_WIDTH:  resolved.ancho_cm != null && Number(resolved.ancho_cm) > 0 ? `${Math.round(Number(resolved.ancho_cm))} cm` : null,
+            SELLER_PACKAGE_LENGTH: resolved.largo_cm != null && Number(resolved.largo_cm) > 0 ? `${Math.round(Number(resolved.largo_cm))} cm` : null,
+            SELLER_PACKAGE_WEIGHT: effectivePesoKg   != null && effectivePesoKg > 0          ? `${Math.round(effectivePesoKg * 1000)} g`       : null,
+            SELLER_PACKAGE_TYPE:   sellerPackageTypeEnviado,
+            fuente:                pesoFuente,
             seller_package_omitidos: sellerPackageOmitidos,
         };
 
