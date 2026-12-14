@@ -1131,10 +1131,28 @@ async function handleCreateLinkedCondition(
     }
 
     const createdItemId = attemptRes.json.item_id;
+    const createdUpId = attemptRes.json.user_product_id ?? null;
+    const linkedSameUp = Boolean(attemptRes.json.linked_same_up);
     const wantsZero = stock_override != null && Number(stock_override) === 0;
-    if (createdItemId && (create_paused || wantsZero)) {
+    let allowZeroStock = wantsZero && !linkedSameUp;
+
+    // Blindaje UP: nunca bajar stock a 0 si el user_product_id comparte otra condición activa
+    if (allowZeroStock && createdUpId) {
+        const { count: activeSiblings } = await supabaseAdmin
+            .from('publicaciones_externas')
+            .select('id', { count: 'exact', head: true })
+            .eq('marketplace_id', marketplace_id)
+            .eq('user_product_id', createdUpId)
+            .eq('status_externo', 'active')
+            .neq('external_item_id', createdItemId);
+        if ((activeSiblings ?? 0) > 0) {
+            allowZeroStock = false;
+        }
+    }
+
+    if (createdItemId && (create_paused || allowZeroStock)) {
         try {
-            if (wantsZero) {
+            if (allowZeroStock) {
                 await meli.updateStock(marketplace_id, [{ itemId: createdItemId, quantity: 0 }]);
             }
             await meli.pauseListing(marketplace_id, createdItemId);
@@ -1142,7 +1160,7 @@ async function handleCreateLinkedCondition(
                 .from('publicaciones_externas')
                 .update({
                     status_externo: 'paused',
-                    ...(wantsZero ? { stock_publicado: 0 } : {}),
+                    ...(allowZeroStock ? { stock_publicado: 0 } : {}),
                     actualizado_el: new Date().toISOString(),
                 })
                 .eq('marketplace_id', marketplace_id)

@@ -92,7 +92,7 @@ interface MesaTrabajoItem {
     cantidad_requerida: number | null;
     articulo_nombre: string | null;
     articulo_codigo_sat: string | null;
-    local_stock: number;
+    local_stock: number | null;
     pricing_categoria: string | null;
     draft_price: number | null;
     precio_equilibrio: number | null;
@@ -134,12 +134,13 @@ const CONDITION_COMBOS: Array<{
 ];
 
 const NEXT_ACTION_META: Record<string, { label: string; cls: string }> = {
-    completed: { label: 'Completa (6/6)', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' },
+    completa: { label: 'Completa (6/6)', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' },
     mapear: { label: '1. Mapear artículo', cls: 'bg-rose-500/15 text-rose-400 border-rose-500/30' },
-    mejorar_calidad_o_sat: { label: '2. Calidad / SAT', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30' },
+    revisar_bloqueo: { label: '2. Revisar bloqueo MeLi', cls: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30' },
+    completar_sat: { label: '2. Completar clave SAT', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30' },
     auditar_precio: { label: '3. Auditar precio', cls: 'bg-orange-500/15 text-orange-400 border-orange-500/30' },
     validar_catalogo: { label: '4. Validar catálogo', cls: 'bg-sky-500/15 text-sky-400 border-sky-500/30' },
-    replicar_base: { label: '5. Lista p/ replicar', cls: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30' },
+    replicar: { label: '5. Lista p/ replicar', cls: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30' },
     agregar_condiciones: { label: '6. Agregar condiciones', cls: 'bg-violet-500/15 text-violet-400 border-violet-500/30' },
 };
 
@@ -494,13 +495,13 @@ export default function MesaTrabajoPage() {
     };
 
     const kpiCards: Array<{ key: StageFilter; title: string; count: number; hint: string; accent: string }> = [
-        { key: 'all', title: 'Base total', count: summary.total, hint: 'Publicaciones base activas/pausadas', accent: 'border-[var(--border)]' },
+        { key: 'all', title: 'Base total', count: summary.total, hint: 'Publicaciones base activas y en revisión', accent: 'border-[var(--border)]' },
         { key: 'ready_to_replicate', title: 'Listas p/ replicar', count: summary.ready_to_replicate, hint: 'Mapeo+Calidad+Precio+Catálogo OK', accent: 'border-indigo-500/40 text-indigo-400' },
         { key: 'missing_mapping', title: '1. Sin mapear', count: summary.missing_mapping, hint: 'Requiere vínculo a catálogo interno', accent: 'border-rose-500/40 text-rose-400' },
         { key: 'missing_sat', title: '2. Sin SAT / Calidad', count: summary.missing_sat, hint: 'Falta clave SAT 8 dígitos en artículo', accent: 'border-amber-500/40 text-amber-400' },
         { key: 'missing_price', title: '3. Precio / Pérdida', count: summary.missing_price, hint: 'Sin auditoría o bajo equilibrio', accent: 'border-orange-500/40 text-orange-400' },
         { key: 'missing_catalog', title: '4. Validar catálogo', count: summary.missing_catalog, hint: 'Requiere aprobar/descartar match MeLi', accent: 'border-sky-500/40 text-sky-400' },
-        { key: 'missing_conditions', title: '6. Sin condiciones', count: summary.missing_conditions, hint: 'Ya en destino pero con ≤1 condición', accent: 'border-violet-500/40 text-violet-400' },
+        { key: 'missing_conditions', title: '6. Sin condiciones', count: summary.missing_conditions, hint: 'Ya en destino con menos condiciones UP que en origen', accent: 'border-violet-500/40 text-violet-400' },
         { key: 'under_review', title: 'En revisión MeLi', count: summary.under_review, hint: 'Publicaciones under_review', accent: 'border-cyan-500/40 text-cyan-400' },
     ];
 
@@ -747,7 +748,7 @@ export default function MesaTrabajoPage() {
 
                                             <td className="py-2.5 px-3 whitespace-nowrap">
                                                 <div className="font-semibold text-[var(--text)]">
-                                                    Bodega: <span className="tabular-nums">{row.local_stock}</span>
+                                                    Bodega: <span className="tabular-nums">{row.local_stock != null ? row.local_stock : '—'}</span>
                                                 </div>
                                                 <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
                                                     MeLi: {row.stock_publicado} · Ventas: {row.sold_quantity}
@@ -923,7 +924,7 @@ export default function MesaTrabajoPage() {
                                             <div>
                                                 <span className="text-[var(--text-muted)]">Cantidad / Stock bodega:</span>
                                                 <div className="font-semibold text-[var(--text)] mt-0.5">
-                                                    Pack x{activeRow.cantidad_requerida ?? 1} · Stock físico: {activeRow.local_stock}
+                                                    Pack x{activeRow.cantidad_requerida ?? 1} · Stock físico: {activeRow.local_stock ?? '—'}
                                                 </div>
                                             </div>
                                         </div>

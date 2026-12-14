@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
+import { dispatchWorker } from '@/lib/dispatch-worker';
 
 export const dynamic = 'force-dynamic';
 
@@ -130,6 +131,8 @@ export async function POST(req: NextRequest) {
         if (insErr) {
             return NextResponse.json({ ok: false, error: insErr.message }, { status: 500 });
         }
+
+        await dispatchWorker().catch(() => {});
 
         return NextResponse.json({
             ok: true,
