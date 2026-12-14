@@ -165,6 +165,19 @@ export async function POST(req: NextRequest) {
                 ? null
                 : ((ov?.gtin && String(ov.gtin).trim()) || String(p.gtin || p.ean || art?.codigo_universal || '').trim() || null);
 
+            const rawConds = Array.isArray(body?.item_linked_conditions?.[p.id])
+                ? body.item_linked_conditions[p.id]
+                : (Array.isArray(ov?.linked_conditions) ? ov.linked_conditions : []);
+            const linkedConditions = rawConds
+                .filter((c: any) => c?.listing_type_id === 'gold_special' || c?.listing_type_id === 'gold_pro')
+                .slice(0, 4)
+                .map((c: any) => ({
+                    listing_type_id: c.listing_type_id,
+                    free_shipping: Boolean(c.free_shipping),
+                    price_override: c.price_override != null && Number(c.price_override) > 0 ? Number(c.price_override) : null,
+                    source_ref_item_id: c.source_ref_item_id ? String(c.source_ref_item_id).trim() : null,
+                }));
+
             prepared.push({
                 pub: p,
                 articulo_id: artId,
@@ -187,6 +200,7 @@ export async function POST(req: NextRequest) {
                         ? String(ov.approved_catalog_product_id).trim()
                         : (ov?.skip_catalog || ov?.catalog_decision === 'discard' ? null : (p.id_producto_catalogo || catChildByPar.get(p.external_item_id) || null)),
                     force_duplicate: forceDuplicateIds.has(p.id),
+                    ...(linkedConditions.length > 0 ? { linked_conditions: linkedConditions } : {}),
                     ...(ov ? { overrides: ov } : {}),
                 },
             });

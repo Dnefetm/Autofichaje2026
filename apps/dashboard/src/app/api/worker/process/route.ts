@@ -959,7 +959,206 @@ async function handleReplicateItem(
         })
         .eq('id', batchItem.id);
 
+    // Encolar condiciones de venta secundarias aprobadas (mismo user_product_id en destino)
+    const rawLinkedConds: any[] = Array.isArray(meta.linked_conditions)
+        ? meta.linked_conditions
+        : (Array.isArray(overrides?.linked_conditions) ? overrides.linked_conditions : []);
+    if (okJson.item_id && rawLinkedConds.length > 0) {
+        const baseLt = String(publishBody.listing_type_id || 'gold_special');
+        const baseFs = Boolean(publishBody.free_shipping);
+        const seenCombo = new Set<string>();
+        const secondaryJobs: any[] = [];
+        for (const c of rawLinkedConds) {
+            const lt = c?.listing_type_id === 'gold_pro' ? 'gold_pro' : (c?.listing_type_id === 'gold_special' ? 'gold_special' : null);
+            if (!lt) continue;
+            const fs = Boolean(c?.free_shipping);
+            if (lt === baseLt && fs === baseFs) continue;
+            const key = `${lt}|${fs ? '1' : '0'}`;
+            if (seenCombo.has(key)) continue;
+            seenCombo.add(key);
+
+            secondaryJobs.push({
+                type: 'create_linked_condition',
+                status: 'pending',
+                priority: 2,
+                scheduled_at: new Date(Date.now() + (secondaryJobs.length + 1) * 3000).toISOString(),
+                payload: {
+                    marketplace_id: batch.target_marketplace_id,
+                    base_item_id: okJson.item_id,
+                    listing_type_id: lt,
+                    free_shipping: fs,
+                    price_override: c?.price_override != null && Number(c.price_override) > 0
+                        ? Number(c.price_override)
+                        : (appliedPrice != null && Number(appliedPrice) > 0 ? Number(appliedPrice) : undefined),
+                    articulo_id: batchItem.articulo_id || undefined,
+                    cantidad_requerida: batchItem.cantidad_requerida || 1,
+                    batch_id: batch.id,
+                    batch_item_id: batchItem.id,
+                    create_paused: Boolean(forcePausedBuffer || publishBody.create_paused),
+                    ...(forceZeroStock ? { stock_override: 0 } : {}),
+                },
+            });
+            if (secondaryJobs.length >= 4) break;
+        }
+        if (secondaryJobs.length > 0) {
+            await supabaseAdmin.from('jobs').insert(secondaryJobs);
+        }
+    }
+
     await syncReplicationBatchProgress(supabaseAdmin, batch.id);
+    return { done: true };
+}
+
+async function recordLinkedConditionOutcome(
+    batchItemId: string | undefined,
+    entry: Record<string, any>,
+): Promise<void> {
+    if (!batchItemId) return;
+    try {
+        const { data: row } = await supabaseAdmin
+            .from('replication_batch_items')
+            .select('metadata')
+            .eq('id', batchItemId)
+            .maybeSingle();
+        const meta = row?.metadata && typeof row.metadata === 'object' ? { ...row.metadata } : {};
+        const prev = Array.isArray(meta.linked_conditions_results) ? meta.linked_conditions_results : [];
+        meta.linked_conditions_results = [...prev.slice(-9), { ...entry, at: new Date().toISOString() }];
+        await supabaseAdmin
+            .from('replication_batch_items')
+            .update({ metadata: meta, updated_at: new Date().toISOString() })
+            .eq('id', batchItemId);
+    } catch { /* trazabilidad best-effort */ }
+}
+
+async function handleCreateLinkedCondition(
+    job: any,
+    meli: MeliAdapter,
+): Promise<{ done: boolean; rescheduled?: boolean }> {
+    const p = job.payload || {};
+    const {
+        marketplace_id,
+        base_item_id,
+        listing_type_id,
+        free_shipping,
+        price_override,
+        articulo_id,
+        cantidad_requerida,
+        batch_item_id,
+        create_paused = false,
+        stock_override,
+    } = p;
+
+    if (!marketplace_id || !base_item_id || !listing_type_id) {
+        throw new Error('create_linked_condition requiere marketplace_id, base_item_id y listing_type_id');
+    }
+
+    const reqBody: Record<string, any> = {
+        marketplace_id,
+        item_id: base_item_id,
+        listing_type_id,
+        free_shipping: Boolean(free_shipping),
+        ...(price_override != null && Number(price_override) > 0 ? { price_override: Number(price_override) } : {}),
+        ...(articulo_id ? { articulo_id } : {}),
+        ...(cantidad_requerida ? { cantidad_requerida: Number(cantidad_requerida) } : {}),
+        ...(stock_override != null && Number(stock_override) > 0 ? { stock_override: Number(stock_override) } : {}),
+        dry_run: false,
+    };
+
+    const invokeNewCondition = async (): Promise<{ status: number; json: any }> => {
+        try {
+            const { POST: newCondPost } = await import('@/app/api/publish/new-condition/route');
+            const req = new NextRequest('http://localhost/api/publish/new-condition', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(reqBody),
+            });
+            const res = await newCondPost(req);
+            const json = await res.json().catch(() => ({}));
+            return { status: res.status, json };
+        } catch (err: any) {
+            return { status: 500, json: { ok: false, error: err?.message || String(err) } };
+        }
+    };
+
+    let attemptRes = await invokeNewCondition();
+
+    const rawErr = `${attemptRes.json?.error || ''} ${attemptRes.json?.message || ''}`.toLowerCase();
+    const isAuth = attemptRes.status === 401 || attemptRes.status === 403 || rawErr.includes('token') || rawErr.includes('unauthorized');
+    if (attemptRes.status >= 400 && isAuth) {
+        try {
+            await meli.refreshToken(marketplace_id);
+            attemptRes = await invokeNewCondition();
+        } catch { /* handled below */ }
+    }
+
+    const errAfterAuth = `${attemptRes.json?.error || ''} ${attemptRes.json?.message || ''}`.toLowerCase();
+    const is429 = attemptRes.status === 429 || errAfterAuth.includes('too_many_requests') || errAfterAuth.includes('rate limit') || errAfterAuth.includes('429');
+    if (attemptRes.status >= 400 && is429) {
+        const nextAttempt = (job.attempts || 0) + 1;
+        if (nextAttempt <= 4) {
+            const jitter = 150 + Math.floor(Math.random() * 400);
+            const delayMs = 15_000 * Math.pow(2, nextAttempt - 1) + jitter;
+            await supabaseAdmin.from('jobs').update({
+                status: 'pending',
+                attempts: nextAttempt,
+                scheduled_at: new Date(Date.now() + delayMs).toISOString(),
+                error_log: `Condición enlazada 429: reintento ${nextAttempt}/4`,
+            }).eq('id', job.id);
+            return { done: true, rescheduled: true };
+        }
+    }
+
+    if (attemptRes.status >= 400 || !attemptRes.json?.ok) {
+        const errMsg = String(attemptRes.json?.error || `HTTP ${attemptRes.status}`).slice(0, 600);
+        await recordLinkedConditionOutcome(batch_item_id, {
+            ok: false,
+            base_item_id,
+            listing_type_id,
+            free_shipping: Boolean(free_shipping),
+            error: errMsg,
+        });
+        if (attemptRes.status === 400 || attemptRes.status === 422 || attemptRes.status === 409) {
+            // Aislamiento poison pill: no reintentar indefinidamente
+            await supabaseAdmin.from('jobs').update({
+                status: 'failed',
+                attempts: (job.attempts || 0) + 1,
+                processed_at: new Date().toISOString(),
+                error_log: `Condición rechazada (${attemptRes.status}): ${errMsg}`,
+            }).eq('id', job.id);
+            return { done: true, rescheduled: true };
+        }
+        throw new Error(errMsg);
+    }
+
+    const createdItemId = attemptRes.json.item_id;
+    const wantsZero = stock_override != null && Number(stock_override) === 0;
+    if (createdItemId && (create_paused || wantsZero)) {
+        try {
+            if (wantsZero) {
+                await meli.updateStock(marketplace_id, [{ itemId: createdItemId, quantity: 0 }]);
+            }
+            await meli.pauseListing(marketplace_id, createdItemId);
+            await supabaseAdmin
+                .from('publicaciones_externas')
+                .update({
+                    status_externo: 'paused',
+                    ...(wantsZero ? { stock_publicado: 0 } : {}),
+                    actualizado_el: new Date().toISOString(),
+                })
+                .eq('marketplace_id', marketplace_id)
+                .eq('external_item_id', createdItemId);
+        } catch { /* best-effort */ }
+    }
+
+    await recordLinkedConditionOutcome(batch_item_id, {
+        ok: true,
+        base_item_id,
+        item_id: createdItemId,
+        user_product_id: attemptRes.json.user_product_id ?? null,
+        linked_same_up: Boolean(attemptRes.json.linked_same_up),
+        listing_type_id,
+        free_shipping: Boolean(free_shipping),
+    });
     return { done: true };
 }
 
@@ -1149,6 +1348,9 @@ await handleSyncSellerSku(job, meli);
 break;
 case 'close_delete_listing_pair':
 await handleCloseDeleteListingPair(job, meli);
+break;
+case 'create_linked_condition':
+resume = await handleCreateLinkedCondition(job, meli);
 break;
 default:
 throw new Error(`Tipo de job no soportado: ${job.type}`);

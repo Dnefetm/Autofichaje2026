@@ -6,10 +6,11 @@ import { supabase } from '@/lib/supabase';
 import {
     Search, RefreshCw, AlertCircle, CheckCircle2, Link2,
     SlidersHorizontal, ExternalLink, MoreVertical, Truck,
-    ChevronDown, ChevronRight, Package, Layers, Clock, Send, Copy, X, Scale
+    ChevronDown, ChevronRight, Package, Layers, Clock, Send, Copy, X, Scale, Workflow
 } from 'lucide-react';
 import Link from 'next/link';
 import MappingModal from '@/components/mapping-modal';
+import { LinkedConditionsCard } from './[id]/linked-conditions-card';
 import { FiltersSidebar, FilterState, defaultFilters } from './filters-sidebar';
 import { cn } from '@/lib/utils';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -516,6 +517,7 @@ function ListingRow({
 function GroupedListingRows({
     group,
     onMapear,
+    onCondiciones,
     mappingIds,
     onPriceAudited,
     selected,
@@ -523,6 +525,7 @@ function GroupedListingRows({
 }: {
     group: GroupedListing;
     onMapear: (l: any) => void;
+    onCondiciones?: (l: any) => void;
     mappingIds: Set<string>;
     onPriceAudited?: (id: string) => void;
     selected: boolean;
@@ -786,6 +789,15 @@ function GroupedListingRows({
                         >
                             Abrir Ficha
                         </Link>
+                        {onCondiciones && parent.status_externo !== 'closed' && parent.tipo_publicacion !== 'catalogo' && parent.tipo_publicacion !== 'catalogo_derivada' && (
+                            <button
+                                onClick={() => onCondiciones(parent)}
+                                className="p-1.5 rounded-lg text-[var(--text-faint)] hover:text-[var(--accent)] hover:bg-[var(--accent)]/10 transition-colors"
+                                title="Condiciones de venta enlazadas (UP)"
+                            >
+                                <Layers className="w-4 h-4" />
+                            </button>
+                        )}
                         <button
                             onClick={() => onMapear(parent)}
                             className="p-1.5 rounded-lg text-[var(--text-faint)] hover:text-[var(--accent)] hover:bg-[var(--accent)]/10 transition-colors"
@@ -946,6 +958,7 @@ export default function VirtualCatalogPage() {
         return '';
     });
     const [selectedListing, setSelectedListing] = useState<any | null>(null);
+    const [conditionsPub, setConditionsPub] = useState<any | null>(null);
     const [filters, setFilters] = useState<FilterState>(() => {
         if (typeof window !== 'undefined') {
             const saved = sessionStorage.getItem('catalog_external_filters');
@@ -1411,6 +1424,13 @@ export default function VirtualCatalogPage() {
                     actions={
                         <>
                             <Link
+                                href="/catalog/external/mesa-trabajo"
+                                className="touch-target inline-flex items-center justify-center gap-2 rounded-lg font-bold transition-all px-3 py-2 text-sm bg-[var(--accent)]/15 text-[var(--accent)] border border-[var(--accent)]/40 hover:bg-[var(--accent)]/25"
+                                title="Flujo guiado de 6 estaciones: Mapeo → Calidad → Precio → Catálogo → Réplica + Condiciones → Control"
+                            >
+                                <Workflow className="w-4 h-4" /> Mesa de Trabajo
+                            </Link>
+                            <Link
                                 href="/catalog/replicar"
                                 className="touch-target inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-all px-3 py-2 text-sm bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--border)]/60"
                             >
@@ -1551,6 +1571,7 @@ export default function VirtualCatalogPage() {
                                                     key={group.parent.id}
                                                     group={group}
                                                     onMapear={setSelectedListing}
+                                                    onCondiciones={setConditionsPub}
                                                     mappingIds={mappingIds}
                                                     onPriceAudited={handlePriceAudited}
                                                     selected={selectedPubs.has(group.parent.id)}
@@ -1721,6 +1742,32 @@ export default function VirtualCatalogPage() {
                     onSuccess={() => { loadListings(true); }}
                     onMappingChange={toggleMapping}
                 />
+            )}
+
+            {/* Modal de Condiciones Enlazadas UP */}
+            {conditionsPub && (
+                <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setConditionsPub(null)}>
+                    <div
+                        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[var(--surface)] rounded-2xl border border-[var(--border)] shadow-2xl p-4 space-y-3"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                                <p className="font-mono text-xs text-[var(--text-faint)]">{conditionsPub.external_item_id}</p>
+                                <p className="text-sm font-bold text-[var(--text)] truncate">{conditionsPub.titulo}</p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setConditionsPub(null)}
+                                className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-2)]"
+                                aria-label="Cerrar"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        </div>
+                        <LinkedConditionsCard publicacionId={conditionsPub.id} />
+                    </div>
+                </div>
             )}
         </div>
     );

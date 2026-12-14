@@ -646,6 +646,79 @@ export async function PATCH(req: NextRequest) {
             return NextResponse.json({ ok: true, count: upsertRows.length });
         }
 
+        if (action === 'save_linked_conditions') {
+            const sourcePubId = String(body?.source_publicacion_id || '').trim();
+            if (!sourcePubId) {
+                return NextResponse.json({ ok: false, error: 'Se requiere source_publicacion_id' }, { status: 400 });
+            }
+
+            const rawConds: any[] = Array.isArray(body?.linked_conditions) ? body.linked_conditions : [];
+            const seenCombos = new Set<string>();
+            const cleanConds: Array<{
+                listing_type_id: 'gold_special' | 'gold_pro';
+                free_shipping: boolean;
+                price_override: number | null;
+                source_ref_item_id: string | null;
+            }> = [];
+
+            for (const c of rawConds) {
+                const lt = c?.listing_type_id === 'gold_pro' ? 'gold_pro' : (c?.listing_type_id === 'gold_special' ? 'gold_special' : null);
+                if (!lt) continue;
+                const fs = Boolean(c?.free_shipping);
+                const comboKey = `${lt}|${fs ? '1' : '0'}`;
+                if (seenCombos.has(comboKey)) continue;
+                seenCombos.add(comboKey);
+
+                const rawPrice = c?.price_override != null && c.price_override !== '' ? Number(c.price_override) : null;
+                const priceOverride = rawPrice != null && Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) / 100 : null;
+                const refItemId = c?.source_ref_item_id ? String(c.source_ref_item_id).trim() : null;
+
+                cleanConds.push({
+                    listing_type_id: lt,
+                    free_shipping: fs,
+                    price_override: priceOverride,
+                    source_ref_item_id: refItemId || null,
+                });
+                if (cleanConds.length >= 4) break;
+            }
+
+            const { data: existing } = await supabaseAdmin
+                .from('replication_item_state')
+                .select('excluded, exclude_reason, overrides_json')
+                .eq('target_marketplace_id', targetId)
+                .eq('source_publicacion_id', sourcePubId)
+                .maybeSingle();
+
+            const nextOv: Record<string, any> =
+                existing?.overrides_json && typeof existing.overrides_json === 'object' && !Array.isArray(existing.overrides_json)
+                    ? { ...existing.overrides_json }
+                    : {};
+
+            if (cleanConds.length > 0) {
+                nextOv.linked_conditions = cleanConds;
+            } else {
+                delete nextOv.linked_conditions;
+            }
+
+            const { data: saved, error: saveErr } = await supabaseAdmin
+                .from('replication_item_state')
+                .upsert({
+                    target_marketplace_id: targetId,
+                    source_publicacion_id: sourcePubId,
+                    excluded: Boolean(existing?.excluded),
+                    exclude_reason: existing?.exclude_reason ?? null,
+                    overrides_json: nextOv,
+                    updated_at: new Date().toISOString(),
+                }, { onConflict: 'target_marketplace_id,source_publicacion_id' })
+                .select('*')
+                .single();
+
+            if (saveErr) {
+                return NextResponse.json({ ok: false, error: saveErr.message }, { status: 500 });
+            }
+            return NextResponse.json({ ok: true, state: saved, linked_conditions: cleanConds });
+        }
+
         return NextResponse.json({ ok: false, error: `Acción PATCH no soportada: ${action}` }, { status: 400 });
     } catch (err: any) {
         return NextResponse.json({ ok: false, error: err?.message || 'Error guardando decisión de catálogo' }, { status: 500 });

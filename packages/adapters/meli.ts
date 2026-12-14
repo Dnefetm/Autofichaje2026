@@ -841,7 +841,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                         ean:           item.attributes?.find((a: any) => a.id === 'EAN')?.value_name || null,
                         gtin:          item.attributes?.find((a: any) => a.id === 'GTIN')?.value_name || null,
                         upc:           item.attributes?.find((a: any) => a.id === 'UPC')?.value_name || null,
-                        pictures_count: item.pictures?.length || 0,
+                        ...(Array.isArray(item.pictures) ? { pictures_count: item.pictures.length } : {}),
                         shipping_mode:  item.shipping?.mode || null,
                         local_pick_up:  item.shipping?.local_pick_up ?? false,
                     };
@@ -1181,7 +1181,7 @@ export class MeliAdapter implements MarketplaceAdapter {
             shipping_dimensions: item.shipping?.dimensions || null,
             warranty: item.warranty || null,
             deal_ids: item.deal_ids || [],
-            pictures_count: item.pictures?.length || 0,
+            ...(Array.isArray(item.pictures) ? { pictures_count: item.pictures.length } : {}),
             video_id: item.video_id || null,
             initial_quantity: item.initial_quantity ?? null,
         };

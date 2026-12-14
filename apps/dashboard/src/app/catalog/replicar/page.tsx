@@ -63,6 +63,14 @@ function ReplicarContent() {
     const [catalogReviewOpen, setCatalogReviewOpen] = useState(false);
     const [catalogReviewIds, setCatalogReviewIds] = useState<string[]>([]);
     const [expandedAssocIds, setExpandedAssocIds] = useState<Set<string>>(new Set());
+    const [condDraftByPub, setCondDraftByPub] = useState<Record<string, Array<{
+        listing_type_id: 'gold_special' | 'gold_pro';
+        free_shipping: boolean;
+        price_override: string;
+        source_ref_item_id?: string | null;
+        checked: boolean;
+    }>>>({});
+    const [savingCondPubId, setSavingCondPubId] = useState<string | null>(null);
     const [excludingIds, setExcludingIds] = useState(false);
 
     // Datos y paginación
@@ -221,6 +229,103 @@ function ReplicarContent() {
             toast.error(err?.message || 'Error actualizando estado');
         } finally {
             setExcludingIds(false);
+        }
+    }
+
+    function openConditionsEditor(it: any) {
+        const pubId = it.publicacion_id;
+        const alreadyOpen = expandedAssocIds.has(pubId);
+        setExpandedAssocIds(prev => {
+            const next = new Set(prev);
+            if (alreadyOpen) next.delete(pubId);
+            else next.add(pubId);
+            return next;
+        });
+        if (alreadyOpen || condDraftByPub[pubId]) return;
+
+        const baseLt = it.listing_type_id === 'gold_pro' ? 'gold_pro' : 'gold_special';
+        const baseFs = Boolean(it.free_shipping);
+        const savedList: any[] = Array.isArray(it.overrides_json?.linked_conditions) ? it.overrides_json.linked_conditions : [];
+        const assocList: any[] = Array.isArray(it.associated_conditions_json) ? it.associated_conditions_json : [];
+        const savedMap = new Map<string, any>(
+            savedList.map((c: any) => [`${c.listing_type_id}|${c.free_shipping ? '1' : '0'}`, c]),
+        );
+        const assocMap = new Map<string, any>(
+            assocList.map((ac: any) => [`${ac.listing_type_id}|${ac.free_shipping ? '1' : '0'}`, ac]),
+        );
+
+        const allCombos: Array<{ listing_type_id: 'gold_special' | 'gold_pro'; free_shipping: boolean }> = [
+            { listing_type_id: 'gold_special', free_shipping: false },
+            { listing_type_id: 'gold_special', free_shipping: true },
+            { listing_type_id: 'gold_pro', free_shipping: false },
+            { listing_type_id: 'gold_pro', free_shipping: true },
+        ];
+
+        const draft = allCombos
+            .filter(c => !(c.listing_type_id === baseLt && c.free_shipping === baseFs))
+            .map(c => {
+                const key = `${c.listing_type_id}|${c.free_shipping ? '1' : '0'}`;
+                const sv = savedMap.get(key);
+                const ac = assocMap.get(key);
+                const defaultPrice = sv?.price_override ?? ac?.precio_venta ?? it.precio_venta ?? '';
+                return {
+                    listing_type_id: c.listing_type_id,
+                    free_shipping: c.free_shipping,
+                    price_override: defaultPrice != null && defaultPrice !== '' ? String(defaultPrice) : '',
+                    source_ref_item_id: ac?.external_item_id || sv?.source_ref_item_id || null,
+                    checked: Boolean(sv),
+                };
+            });
+
+        setCondDraftByPub(prev => ({ ...prev, [pubId]: draft }));
+    }
+
+    async function saveLinkedConditions(it: any) {
+        if (!targetId) return;
+        const pubId = it.publicacion_id;
+        const draft = condDraftByPub[pubId] || [];
+        const chosen = draft
+            .filter(d => d.checked)
+            .map(d => ({
+                listing_type_id: d.listing_type_id,
+                free_shipping: d.free_shipping,
+                price_override: d.price_override.trim() ? Number(d.price_override) : null,
+                source_ref_item_id: d.source_ref_item_id || null,
+            }));
+
+        setSavingCondPubId(pubId);
+        try {
+            const res = await fetch('/api/catalog/replicar/item-state', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'save_linked_conditions',
+                    target_marketplace_id: targetId,
+                    source_publicacion_id: pubId,
+                    linked_conditions: chosen,
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data?.ok) throw new Error(data?.error || 'Error guardando condiciones');
+
+            setItems(prev => prev.map(row => {
+                if (row.publicacion_id !== pubId) return row;
+                const ov = { ...(row.overrides_json || {}) };
+                if (chosen.length > 0) ov.linked_conditions = data.linked_conditions;
+                else delete ov.linked_conditions;
+                return {
+                    ...row,
+                    overrides_json: ov,
+                    has_overrides: Object.keys(ov).length > 0,
+                };
+            }));
+            toast.success(chosen.length > 0
+                ? `${chosen.length} condición(es) secundaria(s) guardada(s)`
+                : 'Condiciones secundarias limpiadas');
+        } catch (err: any) {
+            toast.error(err?.message || 'Error guardando condiciones');
+        } finally {
+            setSavingCondPubId(null);
         }
     }
 
@@ -861,18 +966,18 @@ function ReplicarContent() {
                                                                         type="button"
                                                                         onClick={e => {
                                                                             e.stopPropagation();
-                                                                            setExpandedAssocIds(prev => {
-                                                                                const next = new Set(prev);
-                                                                                if (next.has(it.publicacion_id)) next.delete(it.publicacion_id);
-                                                                                else next.add(it.publicacion_id);
-                                                                                return next;
-                                                                            });
+                                                                            openConditionsEditor(it);
                                                                         }}
                                                                         className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent)]/10 text-[var(--accent)] font-bold hover:brightness-110"
-                                                                        title="Publicación base elegida automáticamente; ver condiciones asociadas en origen"
+                                                                        title="Publicación base elegida automáticamente; ver o elegir condiciones secundarias a crear"
                                                                     >
                                                                         Base · +{it.associated_conditions_count} cond. en origen
                                                                     </button>
+                                                                )}
+                                                                {Array.isArray(it.overrides_json?.linked_conditions) && it.overrides_json.linked_conditions.length > 0 && (
+                                                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--ok)]/15 text-[var(--ok)] font-bold">
+                                                                        +{it.overrides_json.linked_conditions.length} cond. a crear
+                                                                    </span>
                                                                 )}
                                                                 {Number(it.variations_count || 0) > 0 && (
                                                                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--warn)]/10 text-[var(--warn)] font-semibold">
@@ -885,15 +990,66 @@ function ReplicarContent() {
                                                                     </span>
                                                                 )}
                                                             </div>
-                                                            {expandedAssocIds.has(it.publicacion_id) && Array.isArray(it.associated_conditions_json) && (
-                                                                <div className="mt-1.5 p-2 rounded border border-[var(--border)] bg-[var(--surface-2)] space-y-1 text-[10px]" onClick={e => e.stopPropagation()}>
-                                                                    <p className="font-bold text-[var(--text-muted)]">Condiciones asociadas en origen (mismo {it.user_product_id || 'UP'}):</p>
-                                                                    {it.associated_conditions_json.map((ac: any) => (
-                                                                        <div key={ac.external_item_id} className="flex items-center justify-between gap-2 font-mono text-[var(--text-faint)]">
-                                                                            <span>{ac.external_item_id} · {ac.listing_type_id === 'gold_pro' ? 'Premium' : 'Clásica'} · {ac.free_shipping ? 'Envío gratis' : 'Sin envío'}</span>
-                                                                            <span className="font-bold text-[var(--text)]">${Number(ac.precio_venta || 0).toLocaleString('es-MX')}</span>
-                                                                        </div>
-                                                                    ))}
+                                                            {expandedAssocIds.has(it.publicacion_id) && (
+                                                                <div className="mt-1.5 p-2.5 rounded-lg border border-[var(--accent)]/30 bg-[var(--surface-2)] space-y-2 text-[10px]" onClick={e => e.stopPropagation()}>
+                                                                    <div className="flex items-center justify-between gap-2">
+                                                                        <p className="font-bold text-[var(--text)]">
+                                                                            Condiciones secundarias enlazadas (mismo UP en destino)
+                                                                        </p>
+                                                                        <button
+                                                                            type="button"
+                                                                            disabled={savingCondPubId === it.publicacion_id}
+                                                                            onClick={() => saveLinkedConditions(it)}
+                                                                            className="px-2.5 py-1 rounded bg-[var(--accent)] text-[var(--accent-ink)] font-bold hover:brightness-110 disabled:opacity-50"
+                                                                        >
+                                                                            {savingCondPubId === it.publicacion_id ? 'Guardando…' : 'Guardar condiciones'}
+                                                                        </button>
+                                                                    </div>
+                                                                    <div className="space-y-1.5">
+                                                                        {(condDraftByPub[it.publicacion_id] || []).map((row, idx) => (
+                                                                            <div key={`${row.listing_type_id}-${row.free_shipping}`} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--surface)] border border-[var(--border)]">
+                                                                                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                                                                                    <input
+                                                                                        type="checkbox"
+                                                                                        checked={row.checked}
+                                                                                        onChange={e => {
+                                                                                            const checked = e.target.checked;
+                                                                                            setCondDraftByPub(prev => ({
+                                                                                                ...prev,
+                                                                                                [it.publicacion_id]: (prev[it.publicacion_id] || []).map((r, ri) => ri === idx ? { ...r, checked } : r),
+                                                                                            }));
+                                                                                        }}
+                                                                                    />
+                                                                                    <span className="font-semibold text-[var(--text)]">
+                                                                                        {row.listing_type_id === 'gold_pro' ? 'Premium' : 'Clásica'} · {row.free_shipping ? 'Envío gratis' : 'Sin envío gratis'}
+                                                                                    </span>
+                                                                                    {row.source_ref_item_id && (
+                                                                                        <span className="font-mono text-[var(--info)]">
+                                                                                            (origen {row.source_ref_item_id})
+                                                                                        </span>
+                                                                                    )}
+                                                                                </label>
+                                                                                <div className="flex items-center gap-1">
+                                                                                    <span className="text-[var(--text-faint)]">$</span>
+                                                                                    <input
+                                                                                        type="number"
+                                                                                        min="1"
+                                                                                        step="0.01"
+                                                                                        value={row.price_override}
+                                                                                        onChange={e => {
+                                                                                            const val = e.target.value;
+                                                                                            setCondDraftByPub(prev => ({
+                                                                                                ...prev,
+                                                                                                [it.publicacion_id]: (prev[it.publicacion_id] || []).map((r, ri) => ri === idx ? { ...r, price_override: val } : r),
+                                                                                            }));
+                                                                                        }}
+                                                                                        className="w-24 px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] font-mono text-right text-[var(--text)]"
+                                                                                        placeholder="Precio"
+                                                                                    />
+                                                                                </div>
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
                                                                 </div>
                                                             )}
                                                             {it.last_error_status && (
@@ -913,6 +1069,13 @@ function ReplicarContent() {
                                                                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--accent)] text-[10px] font-bold text-[var(--text)]"
                                                                 >
                                                                     <Wrench className="w-2.5 h-2.5 text-[var(--accent)]" /> Revisar / Corregir
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => openConditionsEditor(it)}
+                                                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] text-[10px] font-semibold text-[var(--text-muted)]"
+                                                                >
+                                                                    <Layers className="w-2.5 h-2.5 text-[var(--accent)]" /> + Condiciones
                                                                 </button>
                                                                 <button
                                                                     type="button"
