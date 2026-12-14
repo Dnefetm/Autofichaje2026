@@ -61,7 +61,8 @@ interface AssocCondition {
 interface LinkedConditionSelection {
     listing_type_id: 'gold_special' | 'gold_pro';
     free_shipping: boolean;
-    price: number | null;
+    price_override: number | null;
+    source_ref_item_id?: string | null;
 }
 
 interface MesaTrabajoItem {
@@ -300,7 +301,7 @@ export default function MesaTrabajoPage() {
             const isBase =
                 combo.listing_type_id === (row.listing_type_id || 'gold_special') &&
                 combo.free_shipping === Boolean(row.free_shipping);
-            const defaultPrice = saved?.price ?? assoc?.precio_venta ?? row.precio_venta ?? '';
+            const defaultPrice = saved?.price_override ?? assoc?.precio_venta ?? row.precio_venta ?? '';
             next[combo.key] = {
                 selected: Boolean(saved) || (!isBase && Boolean(assoc) && (row.linked_conditions_selected_json?.length || 0) === 0),
                 price: defaultPrice !== '' && defaultPrice !== null ? String(defaultPrice) : '',
@@ -419,17 +420,21 @@ export default function MesaTrabajoPage() {
             const d = condDraft[combo.key];
             if (!d?.selected) continue;
             const parsed = Number(d.price);
+            const assoc = (activeRow?.associated_conditions_json || []).find(
+                a => a.listing_type_id === combo.listing_type_id && Boolean(a.free_shipping) === combo.free_shipping
+            );
             list.push({
                 listing_type_id: combo.listing_type_id,
                 free_shipping: combo.free_shipping,
-                price: Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : null,
+                price_override: Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : null,
+                source_ref_item_id: assoc?.external_item_id || null,
             });
         }
         return list;
     };
 
     const savePreReplicationConditions = async () => {
-        if (!activeRow) return;
+        if (!activeRow || !targetId) return;
         setSavingConds(true);
         try {
             const selected = buildSelectedLinkedConditions();
@@ -437,7 +442,8 @@ export default function MesaTrabajoPage() {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    publicacion_id: activeRow.publicacion_id,
+                    target_marketplace_id: targetId,
+                    source_publicacion_id: activeRow.publicacion_id,
                     action: 'save_linked_conditions',
                     linked_conditions: selected,
                 }),
@@ -1008,13 +1014,13 @@ export default function MesaTrabajoPage() {
                                     ) : (
                                         <PricingAuditCard
                                             publicacionId={activeRow.publicacion_id}
-                                            salePriceCalculated={activeRow.precio_equilibrio}
-                                            currentPrice={detailData?.pub?.precio_actual ?? activeRow.precio_venta}
-                                            draftPrice={detailData?.pricingDraft?.suggested_price ?? activeRow.draft_price}
-                                            draftStatus={detailData?.pricingDraft?.status ?? null}
-                                            draftDetails={detailData?.pricingDraft?.calculation_details ?? null}
-                                            pricingStatus={activeRow.pricing_categoria}
-                                            lastCalcAt={detailData?.pub?.ultima_auditoria_precio_el ?? activeRow.ultima_auditoria_precio_el}
+                                            salePriceCalculated={detailData?.pub?.sale_price_calculated ?? activeRow.precio_equilibrio}
+                                            currentPrice={detailData?.pub?.precio_venta ?? activeRow.precio_venta}
+                                            draftPrice={detailData?.pricingDraft?.draft_price ?? activeRow.draft_price}
+                                            draftStatus={detailData?.pricingDraft?.pricing_review_status ?? null}
+                                            draftDetails={detailData?.pricingDraft?.details ?? null}
+                                            pricingStatus={detailData?.pub?.pricing_status ?? activeRow.pricing_categoria}
+                                            lastCalcAt={detailData?.pub?.last_calc_at ?? detailData?.pub?.ultima_auditoria_precio_el ?? activeRow.ultima_auditoria_precio_el}
                                             logisticType={detailData?.pub?.logistic_type ?? activeRow.logistic_type}
                                             onOverrideUpdated={refreshDrawerAndList}
                                         />

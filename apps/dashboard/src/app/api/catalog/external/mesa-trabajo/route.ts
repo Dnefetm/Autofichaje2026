@@ -29,19 +29,22 @@ export async function GET(req: NextRequest) {
         const detailPubId = (sp.get('detail_pub_id') || '').trim();
 
         if (detailPubId) {
-            const [{ data: pub }, { data: draft }] = await Promise.all([
+            const [{ data: pub, error: pubErr }, { data: draft, error: draftErr }] = await Promise.all([
                 supabaseAdmin
                     .from('publicaciones_externas')
-                    .select('id, marketplace_id, external_item_id, titulo, seller_sku, seller_custom_field, ean, gtin, precio_venta, precio_actual, logistic_type, status_externo, stock_calculado, ultima_auditoria_precio_el, ultima_auditoria_pub_el')
+                    .select('id, marketplace_id, external_item_id, titulo, seller_sku, seller_custom_field, ean, gtin, precio_venta, sale_price_calculated, pricing_status, last_calc_at, logistic_type, status_externo, ultima_auditoria_precio_el, ultima_auditoria_pub_el')
                     .eq('id', detailPubId)
                     .maybeSingle(),
                 supabaseAdmin
                     .from('publication_pricing_drafts')
-                    .select('suggested_price, status, calculation_details, created_at')
+                    .select('draft_cost, draft_price, pricing_status, pricing_review_status, details, created_at')
                     .eq('publicacion_id', detailPubId)
                     .maybeSingle(),
             ]);
 
+            if (pubErr) {
+                return NextResponse.json({ ok: false, error: pubErr.message }, { status: 500 });
+            }
             if (!pub) {
                 return NextResponse.json({ ok: false, error: 'Publicación no encontrada' }, { status: 404 });
             }
@@ -49,7 +52,7 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({
                 ok: true,
                 pub,
-                pricingDraft: draft || null,
+                pricingDraft: draftErr ? null : (draft || null),
             });
         }
 
