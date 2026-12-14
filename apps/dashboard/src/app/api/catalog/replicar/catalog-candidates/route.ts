@@ -37,13 +37,25 @@ function formatCatalogProduct(prod: any) {
         : [];
 
     const attrMap = new Map(attrs.map((a) => [a.id.toUpperCase(), a.value_name]));
+    const rawShortDesc = prod.short_description;
+    const shortDescription =
+        typeof rawShortDesc === 'string'
+            ? rawShortDesc.trim() || null
+            : rawShortDesc?.content
+                ? String(rawShortDesc.content).trim() || null
+                : null;
+    const refPriceRaw = prod.buy_box_winner?.price ?? prod.price ?? null;
+    const referencePrice = refPriceRaw != null && Number.isFinite(Number(refPriceRaw)) ? Number(refPriceRaw) : null;
+
     return {
         id: String(prod.id),
         name: String(prod.name || prod.title || ''),
         domain_id: prod.domain_id ? String(prod.domain_id) : null,
         permalink: prod.permalink ? String(prod.permalink) : `https://www.mercadolibre.com.mx/p/${encodeURIComponent(String(prod.id))}`,
         picture: pics[0] || null,
-        pictures: pics.slice(0, 5),
+        pictures: pics.slice(0, 6),
+        short_description: shortDescription,
+        reference_price: referencePrice,
         presentation: {
             brand: attrMap.get('BRAND') || null,
             model: attrMap.get('MODEL') || null,
@@ -130,7 +142,7 @@ export async function POST(req: NextRequest) {
                 .in('id', pubIds),
             supabaseAdmin
                 .from('mapeo_publicacion_articulo')
-                .select('publicacion_id, articulo_id, cantidad_requerida, articulos(nombre, marca, modelo, codigo_universal)')
+                .select('publicacion_id, articulo_id, cantidad_requerida, articulos(nombre, marca, modelo, codigo_universal, peso_kg, largo_cm, ancho_cm, alto_cm)')
                 .in('publicacion_id', pubIds),
             supabaseAdmin
                 .from('replication_item_state')
@@ -175,6 +187,14 @@ export async function POST(req: NextRequest) {
 
         const meli = new MeliAdapter();
         let meliWarning: string | null = null;
+
+        // Batch best-effort de fotos y dimensiones/peso reales de las publicaciones origen
+        let sourceSnapMap = new Map<string, any>();
+        if (itemIds.length > 0) {
+            try {
+                sourceSnapMap = await meli.getItemsPackageAttributesBatch(sourceId, itemIds);
+            } catch { /* best-effort */ }
+        }
 
         const items = await runPool(pubRows, 5, async (p: any) => {
             const ov = stateByPub.get(p.id) || {};
@@ -233,12 +253,32 @@ export async function POST(req: NextRequest) {
                 { from_source_catalog: fromSourceCatalog },
             );
 
+            const srcSnap = sourceSnapMap.get(p.external_item_id) || null;
+            const fallbackThumb = toOriginalMeliUrl(p.url_imagen) || null;
+            const srcPictures: string[] = Array.isArray(srcSnap?.pictures) && srcSnap.pictures.length > 0
+                ? srcSnap.pictures.map((u: string) => toOriginalMeliUrl(u) || u).filter(Boolean)
+                : (fallbackThumb ? [fallbackThumb] : []);
+            const srcWeightG: number | null =
+                srcSnap?.meli_measured?.weight_g
+                ?? srcSnap?.seller_package?.weight_g
+                ?? (art?.peso_kg != null && Number(art.peso_kg) > 0 ? Math.round(Number(art.peso_kg) * 1000 * packQty) : null);
+            const srcHeightCm: number | null =
+                srcSnap?.seller_package?.height_cm
+                ?? (art?.alto_cm != null && Number(art.alto_cm) > 0 ? Number(art.alto_cm) : null);
+            const srcWidthCm: number | null =
+                srcSnap?.seller_package?.width_cm
+                ?? (art?.ancho_cm != null && Number(art.ancho_cm) > 0 ? Number(art.ancho_cm) : null);
+            const srcLengthCm: number | null =
+                srcSnap?.seller_package?.length_cm
+                ?? (art?.largo_cm != null && Number(art.largo_cm) > 0 ? Number(art.largo_cm) : null);
+
             return {
                 publicacion_id: p.id,
                 external_item_id: p.external_item_id,
                 source: {
                     titulo: String(ov?.family_name || p.titulo || ''),
-                    url_imagen: toOriginalMeliUrl(p.url_imagen) || null,
+                    url_imagen: srcPictures[0] || fallbackThumb,
+                    pictures: srcPictures.slice(0, 6),
                     permalink: p.permalink || null,
                     precio_venta: p.precio_venta != null ? Number(p.precio_venta) : null,
                     seller_sku: cleanSku,
@@ -249,6 +289,10 @@ export async function POST(req: NextRequest) {
                     components_count: comps.length,
                     es_bundle: Boolean(p.es_bundle) || comps.length > 1,
                     source_catalog_product_id: sourceCatalogId,
+                    weight_g: srcWeightG,
+                    height_cm: srcHeightCm,
+                    width_cm: srcWidthCm,
+                    length_cm: srcLengthCm,
                 },
                 candidate: formatCatalogProduct(rawCandidate),
                 congruence: evaluation,

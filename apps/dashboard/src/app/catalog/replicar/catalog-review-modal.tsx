@@ -2,11 +2,12 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-    X, RefreshCw, CheckCircle2, AlertTriangle, XCircle, ExternalLink, Search, Layers, Package, RotateCcw,
+    X, RefreshCw, CheckCircle2, AlertTriangle, XCircle, ExternalLink, Search, Layers, RotateCcw,
 } from 'lucide-react';
 import { Btn } from '@/components/ui/Btn';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
+import { CatalogComparePanel } from '@/components/catalog-compare-panel';
 
 interface CatalogCandidatePresentation {
     brand: string | null;
@@ -26,7 +27,10 @@ interface FormattedCatalogProduct {
     permalink: string;
     picture: string | null;
     pictures: string[];
+    short_description?: string | null;
+    reference_price?: number | null;
     presentation: CatalogCandidatePresentation;
+    attributes?: Array<{ id: string; name?: string; value_name?: string | null }>;
 }
 
 interface CatalogCandidateRow {
@@ -35,6 +39,7 @@ interface CatalogCandidateRow {
     source: {
         titulo: string;
         url_imagen: string | null;
+        pictures?: string[];
         permalink: string | null;
         precio_venta: number | null;
         seller_sku: string | null;
@@ -45,6 +50,10 @@ interface CatalogCandidateRow {
         components_count: number;
         es_bundle: boolean;
         source_catalog_product_id: string | null;
+        weight_g?: number | null;
+        height_cm?: number | null;
+        width_cm?: number | null;
+        length_cm?: number | null;
     };
     candidate: FormattedCatalogProduct | null;
     congruence: {
@@ -351,152 +360,14 @@ export function CatalogReviewModal({
                                                     : 'border-[var(--border)] bg-[var(--surface)]',
                                     )}
                                 >
-                                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                                        {/* Origen */}
-                                        <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/50 space-y-2">
-                                            <div className="flex items-center justify-between text-[10px] font-bold uppercase text-[var(--text-faint)]">
-                                                <span>Tu publicación origen</span>
-                                                <span className="font-mono">{row.external_item_id}</span>
-                                            </div>
-                                            <div className="flex items-start gap-3">
-                                                {row.source.url_imagen ? (
-                                                    <img src={row.source.url_imagen} alt="" className="w-16 h-16 rounded-lg object-cover border border-[var(--border)] shrink-0" />
-                                                ) : (
-                                                    <div className="w-16 h-16 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center shrink-0">
-                                                        <Package className="w-5 h-5 text-[var(--text-faint)]" />
-                                                    </div>
-                                                )}
-                                                <div className="min-w-0 space-y-1 text-xs">
-                                                    <p className="font-bold text-[var(--text)]">{row.source.titulo}</p>
-                                                    <div className="flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)] font-mono">
-                                                        {row.source.seller_sku && <span>SKU: {row.source.seller_sku}</span>}
-                                                        {row.source.gtin && <span>GTIN: {row.source.gtin}</span>}
-                                                        <span>
-                                                            Precio: ${Number(row.source.precio_venta || 0).toLocaleString('es-MX')}
-                                                        </span>
-                                                    </div>
-                                                    <div className="flex flex-wrap gap-1.5 text-[10px]">
-                                                        <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] font-semibold">
-                                                            Pack/Cant.: ×{row.source.cantidad_requerida}
-                                                        </span>
-                                                        {row.source.es_bundle && (
-                                                            <span className="px-1.5 py-0.5 rounded bg-[var(--err)]/15 text-[var(--err)] font-bold">
-                                                                Kit ({row.source.components_count} comp.)
-                                                            </span>
-                                                        )}
-                                                        {row.source.source_catalog_product_id ? (
-                                                            <span className="px-1.5 py-0.5 rounded bg-[var(--info)]/15 text-[var(--info)] font-mono font-bold">
-                                                                En origen: {row.source.source_catalog_product_id}
-                                                            </span>
-                                                        ) : (
-                                                            <span className="px-1.5 py-0.5 rounded bg-[var(--warn)]/15 text-[var(--warn)] font-semibold">
-                                                                Sin catálogo en origen
-                                                            </span>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        {/* Candidato Catálogo MeLi */}
-                                        <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/50 space-y-2">
-                                            <div className="flex items-center justify-between text-[10px] font-bold uppercase">
-                                                <span className="text-[var(--text-faint)]">Ficha Catálogo MeLi Candidata</span>
-                                                <span
-                                                    className={cn(
-                                                        'px-2 py-0.5 rounded-full font-bold',
-                                                        lvl === 'congruent_inherited'
-                                                            ? 'bg-[var(--ok)]/15 text-[var(--ok)]'
-                                                            : lvl === 'mismatch'
-                                                                ? 'bg-[var(--err)]/15 text-[var(--err)]'
-                                                                : lvl === 'needs_review'
-                                                                    ? 'bg-[var(--warn)]/15 text-[var(--warn)]'
-                                                                    : 'bg-[var(--surface)] text-[var(--text-faint)]',
-                                                    )}
-                                                >
-                                                    {lvl === 'congruent_inherited'
-                                                        ? '🟢 Heredado congruente'
-                                                        : lvl === 'mismatch'
-                                                            ? '🔴 Discrepancia detectada'
-                                                            : lvl === 'needs_review'
-                                                                ? '🟡 Por validar'
-                                                                : '⚪ Sin ficha en MeLi'}
-                                                </span>
-                                            </div>
-
-                                            {cat ? (
-                                                <div className="flex items-start gap-3">
-                                                    {cat.picture ? (
-                                                        <img src={cat.picture} alt="" className="w-16 h-16 rounded-lg object-cover border border-[var(--border)] shrink-0" />
-                                                    ) : (
-                                                        <div className="w-16 h-16 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center shrink-0">
-                                                            <Layers className="w-5 h-5 text-[var(--text-faint)]" />
-                                                        </div>
-                                                    )}
-                                                    <div className="min-w-0 space-y-1 text-xs flex-1">
-                                                        <div className="flex items-start justify-between gap-2">
-                                                            <p className="font-bold text-[var(--text)]">{cat.name}</p>
-                                                            <a
-                                                                href={cat.permalink}
-                                                                target="_blank"
-                                                                rel="noreferrer"
-                                                                className="inline-flex items-center gap-1 text-[10px] font-mono text-[var(--accent)] hover:underline shrink-0"
-                                                            >
-                                                                {cat.id} <ExternalLink className="w-3 h-3" />
-                                                            </a>
-                                                        </div>
-                                                        <div className="flex flex-wrap gap-1.5 text-[10px] text-[var(--text-muted)]">
-                                                            {cat.presentation.units_per_pack && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] font-semibold">
-                                                                    Unidades/pack: {cat.presentation.units_per_pack}
-                                                                </span>
-                                                            )}
-                                                            {(cat.presentation.net_weight || cat.presentation.unit_weight) && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] font-semibold">
-                                                                    Peso: {cat.presentation.net_weight || cat.presentation.unit_weight}
-                                                                </span>
-                                                            )}
-                                                            {cat.presentation.volume && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] font-semibold">
-                                                                    Volumen: {cat.presentation.volume}
-                                                                </span>
-                                                            )}
-                                                            {cat.presentation.brand && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)]">
-                                                                    Marca: {cat.presentation.brand}
-                                                                </span>
-                                                            )}
-                                                            {cat.presentation.model && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)]">
-                                                                    Modelo: {cat.presentation.model}
-                                                                </span>
-                                                            )}
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            ) : (
-                                                <p className="text-xs text-[var(--text-faint)] py-3">
-                                                    No se encontró ficha automática. Usa &quot;Buscar otro catálogo&quot; si quieres buscar por texto o pegar un MLM.
-                                                </p>
-                                            )}
-
-                                            {row.congruence.reasons.length > 0 && (
-                                                <div className="space-y-0.5 pt-1">
-                                                    {row.congruence.reasons.map((r, ri) => (
-                                                        <p
-                                                            key={ri}
-                                                            className={cn(
-                                                                'text-[11px] flex items-start gap-1',
-                                                                lvl === 'mismatch' ? 'text-[var(--err)] font-semibold' : 'text-[var(--warn)]',
-                                                            )}
-                                                        >
-                                                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" /> {r}
-                                                        </p>
-                                                    ))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
+                                    <CatalogComparePanel
+                                        source={{
+                                            ...row.source,
+                                            external_item_id: row.external_item_id,
+                                        }}
+                                        candidate={cat}
+                                        congruence={row.congruence}
+                                    />
 
                                     {/* Acciones del operario */}
                                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -592,24 +463,53 @@ export function CatalogReviewModal({
                                             {searchResults.length > 0 && (
                                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                                                     {searchResults.map((alt) => (
-                                                        <div key={alt.id} className="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] flex items-start gap-2.5">
-                                                            {alt.picture ? (
-                                                                <img src={alt.picture} alt="" className="w-12 h-12 rounded object-cover border border-[var(--border)] shrink-0" />
-                                                            ) : (
-                                                                <div className="w-12 h-12 rounded bg-[var(--surface-2)] shrink-0" />
-                                                            )}
-                                                            <div className="min-w-0 flex-1 space-y-1 text-[11px]">
-                                                                <p className="font-bold text-[var(--text)] line-clamp-2">{alt.name}</p>
-                                                                <div className="flex flex-wrap gap-1.5 text-[10px] text-[var(--text-muted)]">
-                                                                    <a href={alt.permalink} target="_blank" rel="noreferrer" className="font-mono text-[var(--accent)] hover:underline">
-                                                                        {alt.id}
-                                                                    </a>
-                                                                    {alt.presentation.units_per_pack && <span>· Pack: {alt.presentation.units_per_pack}</span>}
-                                                                    {(alt.presentation.net_weight || alt.presentation.unit_weight) && (
-                                                                        <span>· Peso: {alt.presentation.net_weight || alt.presentation.unit_weight}</span>
-                                                                    )}
-                                                                    {alt.presentation.volume && <span>· Vol: {alt.presentation.volume}</span>}
+                                                        <div key={alt.id} className="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-2">
+                                                            <div className="flex items-start gap-2.5">
+                                                                <div className="flex flex-wrap gap-1 shrink-0 max-w-[140px]">
+                                                                    {(alt.pictures?.length ? alt.pictures : (alt.picture ? [alt.picture] : [])).slice(0, 3).map((pic, pi) => (
+                                                                        <img key={pi} src={pic} alt="" className="w-11 h-11 rounded object-cover border border-[var(--border)] bg-white" />
+                                                                    ))}
                                                                 </div>
+                                                                <div className="min-w-0 flex-1 space-y-1 text-[11px]">
+                                                                    <p className="font-bold text-[var(--text)] line-clamp-2">{alt.name}</p>
+                                                                    <div className="flex flex-wrap gap-1.5 text-[10px] text-[var(--text-muted)]">
+                                                                        <a href={alt.permalink} target="_blank" rel="noreferrer" className="font-mono text-[var(--accent)] hover:underline inline-flex items-center gap-0.5">
+                                                                            {alt.id} <ExternalLink className="w-2.5 h-2.5" />
+                                                                        </a>
+                                                                        {alt.reference_price != null && (
+                                                                            <span className="font-mono font-semibold text-[var(--text)]">
+                                                                                · ${Number(alt.reference_price).toLocaleString('es-MX')}
+                                                                            </span>
+                                                                        )}
+                                                                        {alt.presentation.units_per_pack && <span>· Pack: {alt.presentation.units_per_pack}</span>}
+                                                                        {(alt.presentation.net_weight || alt.presentation.unit_weight) && (
+                                                                            <span>· Peso: {alt.presentation.net_weight || alt.presentation.unit_weight}</span>
+                                                                        )}
+                                                                        {alt.presentation.volume && <span>· Vol: {alt.presentation.volume}</span>}
+                                                                    </div>
+                                                                    {alt.short_description && (
+                                                                        <p className="text-[10px] text-[var(--text-faint)] line-clamp-2">{alt.short_description}</p>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+
+                                                            {Array.isArray(alt.attributes) && alt.attributes.length > 0 && (
+                                                                <details className="border-t border-[var(--border)]/60 pt-1">
+                                                                    <summary className="text-[10px] font-semibold text-[var(--text-faint)] cursor-pointer select-none">
+                                                                        Ver ficha completa ({alt.attributes.length} atributos)
+                                                                    </summary>
+                                                                    <div className="mt-1 space-y-0.5 max-h-28 overflow-y-auto text-[10px]">
+                                                                        {alt.attributes.map((a) => (
+                                                                            <div key={a.id} className="flex justify-between gap-2">
+                                                                                <span className="text-[var(--text-faint)] shrink-0">{a.name || a.id}</span>
+                                                                                <span className="text-[var(--text)] text-right">{a.value_name || '—'}</span>
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                </details>
+                                                            )}
+
+                                                            <div className="flex justify-end">
                                                                 <button
                                                                     type="button"
                                                                     disabled={isBusy}

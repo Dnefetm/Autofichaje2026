@@ -33,6 +33,7 @@ export interface MeliPackageSnapshot {
     };
     volumetric_weight_g: number | null;
     billable_weight_g: number | null;
+    pictures?: string[];
 }
 
 /**
@@ -2582,6 +2583,14 @@ export class MeliAdapter implements MarketplaceAdapter {
                         ? Math.max(spG ?? 0, volumetric_weight_g ?? 0)
                         : null;
 
+                const pictures = Array.isArray(item.pictures)
+                    ? item.pictures
+                        .map((p: any) => String(p?.secure_url || p?.url || '').trim())
+                        .filter(Boolean)
+                        .slice(0, 5)
+                        .map((u: string) => u.replace(/^http:/i, 'https:').replace(/-[IVMC]\.(jpg|jpeg|png|webp)$/i, '-F.$1'))
+                    : [];
+
                 result.set(item.id, {
                     id: item.id,
                     status: item.status || '',
@@ -2609,6 +2618,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                     },
                     volumetric_weight_g,
                     billable_weight_g,
+                    pictures,
                 });
             }
         };
