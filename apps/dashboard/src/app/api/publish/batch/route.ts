@@ -64,21 +64,29 @@ export async function GET(req: NextRequest) {
         }
 
         const publicados: Record<string, string[]> = {};
+        const publicados_detalle: Record<string, Array<{ id: string; external_item_id: string }>> = {};
         if (accountId && articuloIds.length > 0) {
             const { data: maps } = await supabaseAdmin
                 .from('mapeo_publicacion_articulo')
-                .select('articulo_id, publicaciones_externas!inner(external_item_id, status_externo, marketplace_id)')
+                .select('articulo_id, publicaciones_externas!inner(id, external_item_id, status_externo, marketplace_id)')
                 .in('articulo_id', articuloIds)
                 .eq('publicaciones_externas.marketplace_id', accountId);
 
             for (const m of (maps || []) as any[]) {
                 const st = m?.publicaciones_externas?.status_externo;
+                const pubId = m?.publicaciones_externas?.id;
                 const extId = m?.publicaciones_externas?.external_item_id;
                 const artId = m?.articulo_id;
                 if (!artId || !extId) continue;
                 if (['active', 'paused', 'under_review'].includes(st)) {
                     if (!publicados[artId]) publicados[artId] = [];
                     if (!publicados[artId].includes(extId)) publicados[artId].push(extId);
+                    if (pubId) {
+                        if (!publicados_detalle[artId]) publicados_detalle[artId] = [];
+                        if (!publicados_detalle[artId].some((x) => x.external_item_id === extId)) {
+                            publicados_detalle[artId].push({ id: String(pubId), external_item_id: String(extId) });
+                        }
+                    }
                 }
             }
         }
@@ -93,6 +101,7 @@ export async function GET(req: NextRequest) {
             },
             jobs: recentRes.data || [],
             publicados,
+            publicados_detalle,
         });
     } catch (e: any) {
         return NextResponse.json({ ok: false, error: e?.message || 'Error consultando cola' }, { status: 500 });

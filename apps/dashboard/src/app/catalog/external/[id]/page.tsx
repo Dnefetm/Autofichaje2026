@@ -6,7 +6,7 @@ import { supabase } from '@/lib/supabase';
 import {
     ArrowLeft, ExternalLink, Link2, Package, Truck, RefreshCw, FileText,
     CheckCircle2, AlertCircle, Tag, BarChart2, ShieldCheck, Zap,
-    Clock, Globe, DollarSign, Pencil, X, Check, Loader2, Layers, Copy, Lock, Image as ImageIcon
+    Clock, Globe, DollarSign, Pencil, X, Check, Loader2, Layers, Copy, Lock, Image as ImageIcon, Trash2
 } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -419,6 +419,55 @@ function StatusToggle({ id, current, disabled }: { id: string; current: string; 
             </div>
             {errorMsg && <p className="text-[10px] text-[var(--err)]">{errorMsg}</p>}
         </div>
+    );
+}
+
+function DeleteListingButton({
+    id,
+    externalItemId,
+    status,
+    soldQuantity,
+    onDeleted,
+}: {
+    id: string;
+    externalItemId: string;
+    status: string;
+    soldQuantity: number;
+    onDeleted: () => void;
+}) {
+    const [deleting, setDeleting] = useState(false);
+
+    if (status === 'closed' || soldQuantity > 0) return null;
+
+    const handleDelete = async () => {
+        if (!confirm(`¿Cerrar y eliminar definitivamente ${externalItemId} de Mercado Libre? Esta acción no se puede deshacer.`)) return;
+        setDeleting(true);
+        try {
+            const res = await fetch(`/api/vitrinas/${id}`, { method: 'DELETE' });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                throw new Error(data?.error || 'No se pudo eliminar en MeLi');
+            }
+            toast.success(`Publicación ${externalItemId} cerrada y eliminada en Mercado Libre`);
+            onDeleted();
+        } catch (err: any) {
+            toast.error(err?.message || 'Error al eliminar en MeLi');
+        } finally {
+            setDeleting(false);
+        }
+    };
+
+    return (
+        <button
+            type="button"
+            onClick={handleDelete}
+            disabled={deleting}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-[var(--err)]/10 text-[var(--err)] border border-[var(--err)]/30 hover:bg-[var(--err)]/20 disabled:opacity-50 transition-colors"
+            title="Cerrar y eliminar publicación definitivamente en Mercado Libre (solo sin ventas)"
+        >
+            {deleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+            Eliminar de MeLi
+        </button>
     );
 }
 
@@ -960,6 +1009,13 @@ export default function PublicacionDetailPage({ params }: { params: Promise<{ id
                         <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap gap-2 mb-2">
                                 <StatusToggle id={id} current={pub.status_externo} disabled={pub.sync_disabled || false} />
+                                <DeleteListingButton
+                                    id={id}
+                                    externalItemId={pub.external_item_id}
+                                    status={pub.status_externo}
+                                    soldQuantity={Number(pub.sold_quantity ?? 0)}
+                                    onDeleted={() => loadAll(true)}
+                                />
                                 {pub.posible_eliminada && (
                                     <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-[var(--warn)]/15 text-[var(--warn)] border border-[var(--warn)]/40">
                                         ⚠ Posible eliminada

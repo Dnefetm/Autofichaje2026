@@ -157,3 +157,101 @@ export async function PATCH(
         return NextResponse.json({ ok: false, error: typeof msg === 'string' ? msg : JSON.stringify(msg) }, { status: 500 });
     }
 }
+
+/**
+ * DELETE /api/vitrinas/[id]
+ * Cierra y elimina definitivamente una publicación (y su par tradicional/catálogo si aplica)
+ * en Mercado Libre, solo cuando sold_quantity === 0. Reutiliza MeliAdapter.closeAndDeleteListing.
+ */
+export async function DELETE(
+    _req: NextRequest,
+    { params }: { params: Promise<{ id: string }> }
+) {
+    const { id } = await params;
+    try {
+        const { data: pub, error } = await supabaseAdmin
+            .from('publicaciones_externas')
+            .select('id, marketplace_id, external_item_id, status_externo, sold_quantity, tipo_publicacion, par_item_id')
+            .eq('id', id)
+            .single();
+
+        if (error || !pub || !pub.external_item_id || !pub.marketplace_id) {
+            return NextResponse.json({ ok: false, error: 'Publicación no encontrada' }, { status: 404 });
+        }
+        if (Number(pub.sold_quantity ?? 0) > 0) {
+            return NextResponse.json(
+                { ok: false, error: 'No se puede eliminar una publicación con ventas registradas; solo se puede pausar.' },
+                { status: 400 },
+            );
+        }
+
+        let pairPub: any = null;
+        if (pub.par_item_id) {
+            const { data: pairRow } = await supabaseAdmin
+                .from('publicaciones_externas')
+                .select('id, external_item_id, status_externo, sold_quantity, tipo_publicacion')
+                .eq('marketplace_id', pub.marketplace_id)
+                .eq('external_item_id', pub.par_item_id)
+                .maybeSingle();
+            if (pairRow) {
+                if (Number(pairRow.sold_quantity ?? 0) > 0) {
+                    return NextResponse.json(
+                        { ok: false, error: `La publicación par (${pairRow.external_item_id}) tiene ventas registradas; no se puede eliminar.` },
+                        { status: 400 },
+                    );
+                }
+                pairPub = pairRow;
+            }
+        }
+
+        // Orden estricto MeLi: tradicional primero, luego catálogo
+        const itemsToDelete: string[] = [];
+        if (pub.tipo_publicacion === 'catalogo' && pairPub?.external_item_id) {
+            itemsToDelete.push(String(pairPub.external_item_id).trim(), String(pub.external_item_id).trim());
+        } else {
+            itemsToDelete.push(String(pub.external_item_id).trim());
+            if (pairPub?.external_item_id) itemsToDelete.push(String(pairPub.external_item_id).trim());
+        }
+
+        const meli = new MeliAdapter();
+        const processedIds: string[] = [];
+        for (let i = 0; i < itemsToDelete.length; i++) {
+            const itemId = itemsToDelete[i];
+            if (!itemId || processedIds.includes(itemId)) continue;
+            await (meli as any).closeAndDeleteListing(pub.marketplace_id, itemId);
+            processedIds.push(itemId);
+            if (i + 1 < itemsToDelete.length) {
+                await new Promise((r) => setTimeout(r, 800));
+            }
+        }
+
+        const { data: updatedPubs } = await supabaseAdmin
+            .from('publicaciones_externas')
+            .update({
+                status_externo: 'closed',
+                stock_publicado: 0,
+                sub_status: ['deleted'],
+                actualizado_el: new Date().toISOString(),
+            })
+            .eq('marketplace_id', pub.marketplace_id)
+            .in('external_item_id', processedIds)
+            .select('id, external_item_id');
+
+        for (const p of updatedPubs || []) {
+            await registrarAuditoria(p.id, 'publicacion', 'cerrada_eliminada_controlada', {
+                source: 'dashboard_ui',
+                external_item_id: p.external_item_id,
+            });
+        }
+
+        return NextResponse.json({ ok: true, deleted_items: processedIds });
+    } catch (err: any) {
+        const msg =
+            err?.response?.data?.message ||
+            err?.response?.data?.error ||
+            err?.message ||
+            'Error al eliminar publicación en MeLi';
+        console.error('[DELETE /api/vitrinas/[id]]', msg);
+        return NextResponse.json({ ok: false, error: typeof msg === 'string' ? msg : JSON.stringify(msg) }, { status: 500 });
+    }
+}

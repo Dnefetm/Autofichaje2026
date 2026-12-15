@@ -106,6 +106,8 @@ export default function PublicarDaiPage() {
 
     // Cola y publicaciones existentes
     const [publicados, setPublicados] = useState<Record<string, string[]>>({});
+    const [publicadosDetalle, setPublicadosDetalle] = useState<Record<string, Array<{ id: string; external_item_id: string }>>>({});
+    const [eliminandoPubId, setEliminandoPubId] = useState<string | null>(null);
     const [queueJobs, setQueueJobs] = useState<PublishJob[]>([]);
     const [queueCounts, setQueueCounts] = useState<QueueCounts>({
         pending: 0,
@@ -156,6 +158,7 @@ export default function PublicarDaiPage() {
                 setQueueJobs(d.jobs || []);
                 if (d.counts) setQueueCounts(d.counts);
                 if (d.publicados) setPublicados(d.publicados);
+                if (d.publicados_detalle) setPublicadosDetalle(d.publicados_detalle);
             }
         } catch {
             // No bloquear la pantalla si falla refresco de cola
@@ -516,6 +519,27 @@ export default function PublicarDaiPage() {
         }
     }
 
+    async function eliminarPublicacion(pubId: string, extId: string) {
+        if (!confirm(`¿Cerrar y eliminar definitivamente ${extId} de Mercado Libre? Esta acción no se puede deshacer.`)) return;
+        setEliminandoPubId(pubId);
+        setError(null);
+        setPublishMsg(null);
+        try {
+            const res = await fetch(`/api/vitrinas/${pubId}`, { method: 'DELETE' });
+            const d = await res.json();
+            if (!res.ok || !d.ok) {
+                setError(d?.error || `No se pudo eliminar ${extId}`);
+                return;
+            }
+            setPublishMsg(`Publicación ${extId} cerrada y eliminada de Mercado Libre.`);
+            await cargarCola(accountId, filas);
+        } catch (e: any) {
+            setError(e?.message || 'Error de red');
+        } finally {
+            setEliminandoPubId(null);
+        }
+    }
+
     async function capturar360(sku: string) {
         setPreparando(sku);
         setError(null);
@@ -819,6 +843,7 @@ export default function PublicarDaiPage() {
                                         const artId = artIdDe(f.sku_proveedor);
                                         const checked = Boolean(seleccionados[f.sku_proveedor]);
                                         const pubIds = artId ? (publicados[artId] || []) : [];
+                                        const pubDetailList = artId ? (publicadosDetalle[artId] || []) : [];
                                         return (
                                             <tr key={f.sku_proveedor} className="hover:bg-[var(--bg)]/60">
                                                 <td className="px-3 py-2">
@@ -848,11 +873,28 @@ export default function PublicarDaiPage() {
                                                         ) : (
                                                             <span className="text-[var(--text-faint)]">—</span>
                                                         )}
-                                                        {pubIds.length > 0 && (
-                                                            <span className="inline-block px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-mono text-[10px] w-fit">
-                                                                {pubIds[0]}
+                                                        {(pubDetailList.length > 0 ? pubDetailList : pubIds.map((extId) => ({ id: '', external_item_id: extId }))).map((pItem) => (
+                                                            <span key={pItem.external_item_id} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-mono text-[10px] w-fit">
+                                                                {pItem.id ? (
+                                                                    <Link href={`/catalog/external/${pItem.id}`} className="hover:underline" title="Abrir publicación en el gestor">
+                                                                        {pItem.external_item_id}
+                                                                    </Link>
+                                                                ) : (
+                                                                    pItem.external_item_id
+                                                                )}
+                                                                {pItem.id && (
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={eliminandoPubId === pItem.id}
+                                                                        onClick={() => eliminarPublicacion(pItem.id, pItem.external_item_id)}
+                                                                        className="text-[var(--text-faint)] hover:text-[var(--err)] disabled:opacity-40"
+                                                                        title={`Cerrar y eliminar ${pItem.external_item_id} de Mercado Libre`}
+                                                                    >
+                                                                        <X className="w-2.5 h-2.5" />
+                                                                    </button>
+                                                                )}
                                                             </span>
-                                                        )}
+                                                        ))}
                                                     </div>
                                                 </td>
                                                 <td className="px-3 py-2 text-right whitespace-nowrap">
