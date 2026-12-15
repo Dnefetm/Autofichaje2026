@@ -52,7 +52,8 @@ export default function PublicarLotePage() {
             .order('nombre', { ascending: true })
             .limit(200);
         if (term.trim()) {
-            q = q.or(`nombre.ilike.%${term.trim()}%,modelo.ilike.%${term.trim()}%,codigo_universal.ilike.%${term.trim()}%`);
+            const t = term.trim();
+            q = q.or(`nombre.ilike.%${t}%,marca.ilike.%${t}%,modelo.ilike.%${t}%,codigo_universal.ilike.%${t}%`);
         }
         const { data, error: err } = await q;
         if (err) setError(err.message);
@@ -64,7 +65,7 @@ export default function PublicarLotePage() {
         setSeleccion((prev) => {
             const next = { ...prev };
             if (next[articuloId] !== undefined) delete next[articuloId];
-            else next[articuloId] = '1';
+            else next[articuloId] = '';
             return next;
         });
     }
@@ -74,7 +75,7 @@ export default function PublicarLotePage() {
     }
 
     function seleccionados() {
-        return Object.entries(seleccion).filter(([, stock]) => stock !== '' && Number(stock) >= 0);
+        return Object.entries(seleccion).filter(([, stock]) => stock.trim() === '' || (!isNaN(Number(stock)) && Number(stock) >= 0));
     }
 
     async function publicarLote() {
@@ -82,7 +83,7 @@ export default function PublicarLotePage() {
         const items = seleccionados().map(([articulo_id, stock]) => ({
             articulo_id,
             marketplace_id: accountId,
-            stock_override: Number(stock),
+            ...(stock.trim() !== '' ? { stock_override: Number(stock) } : {}),
             listing_type_id: 'gold_special',
         }));
         if (items.length === 0) { setError('Selecciona al menos un artículo'); return; }
@@ -111,7 +112,7 @@ export default function PublicarLotePage() {
             <Page>
                 <PageHeader
                     title="Publicar en lote"
-                    description={`Selecciona artículos y fija el stock inicial (default 1). Se encolan y el worker los publica uno por uno.`}
+                    description="Selecciona artículos y deja el stock en Auto (usa política del proveedor o inventario físico) o fija un valor manual. Se encolan y el worker los publica uno por uno."
                     actions={<></>}
                 />
 
@@ -136,7 +137,7 @@ export default function PublicarLotePage() {
                             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-faint)]" />
                             <input
                                 type="text"
-                                placeholder="Buscar por nombre, modelo o GTIN…"
+                                placeholder="Buscar por nombre, marca, modelo o GTIN…"
                                 value={busqueda}
                                 onChange={(e) => setBusqueda(e.target.value)}
                                 onKeyDown={(e) => e.key === 'Enter' && cargar(busqueda)}
@@ -198,7 +199,8 @@ export default function PublicarLotePage() {
                                                         type="number"
                                                         min="0"
                                                         disabled={!selected}
-                                                        value={selected ? seleccion[a.articulo_id] : '1'}
+                                                        placeholder="Auto"
+                                                        value={selected ? seleccion[a.articulo_id] : ''}
                                                         onChange={(e) => setStock(a.articulo_id, e.target.value)}
                                                         className="w-full px-2 py-1.5 text-sm border border-[var(--border)] rounded-md bg-[var(--surface)] font-mono disabled:opacity-40"
                                                     />

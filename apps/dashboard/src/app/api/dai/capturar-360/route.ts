@@ -50,10 +50,23 @@ export async function POST(req: NextRequest) {
         fichaId = nueva.id;
     }
 
-    // 4. Descargar + subir + registrar
+    // 4. Descargar + subir + registrar de forma idempotente (sin duplicar filas en ficha_imagenes)
     const bucket = 'ficha-imagenes';
+    const { data: existingRows } = await supabaseAdmin
+        .from('ficha_imagenes')
+        .select('id, storage_path')
+        .eq('ficha_id', fichaId)
+        .eq('tipo', '360');
+    const existingByPath = new Map<string, string>();
+    for (const row of existingRows || []) {
+        if (row?.storage_path && row?.id && !existingByPath.has(row.storage_path)) {
+            existingByPath.set(row.storage_path, row.id);
+        }
+    }
+
     let orden = 0;
     let capturadas = 0;
+    const capturedPaths = new Set<string>();
     for (const url of elegidos) {
         orden++;
         try {
@@ -64,18 +77,46 @@ export async function POST(req: NextRequest) {
             const { error: upErr } = await supabaseAdmin.storage.from(bucket).upload(p, buf, { contentType: 'image/jpeg', upsert: true });
             if (upErr) continue;
             const pub = supabaseAdmin.storage.from(bucket).getPublicUrl(p);
-            await supabaseAdmin.from('ficha_imagenes').insert({
-                ficha_id: fichaId,
-                url: pub.data.publicUrl,
-                storage_path: p,
-                orden,
-                tipo: '360',
-                formato: 'jpg',
-                fuente: 'dai_360',
-                url_original: url,
-            });
+            const existingId = existingByPath.get(p);
+            if (existingId) {
+                const { error: updErr } = await supabaseAdmin
+                    .from('ficha_imagenes')
+                    .update({
+                        url: pub.data.publicUrl,
+                        orden,
+                        formato: 'jpg',
+                        fuente: 'dai_360',
+                        url_original: url,
+                    })
+                    .eq('id', existingId);
+                if (updErr) continue;
+            } else {
+                const { error: insErr } = await supabaseAdmin.from('ficha_imagenes').insert({
+                    ficha_id: fichaId,
+                    url: pub.data.publicUrl,
+                    storage_path: p,
+                    orden,
+                    tipo: '360',
+                    formato: 'jpg',
+                    fuente: 'dai_360',
+                    url_original: url,
+                });
+                if (insErr) continue;
+            }
+            capturedPaths.add(p);
             capturadas++;
         } catch { /* skip frame */ }
+    }
+
+    // Limpiar frames 360 viejos de la ficha si el nuevo conjunto tiene menos ángulos o rutas distintas
+    if (capturadas > 0 && Array.isArray(existingRows) && existingRows.length > 0) {
+        const staleIds = existingRows
+            .filter((row: any) => !row?.storage_path || !capturedPaths.has(row.storage_path))
+            .map((row: any) => row.id)
+            .filter(Boolean);
+        if (staleIds.length > 0) {
+            await supabaseAdmin.from('ficha_imagenes').delete().in('id', staleIds);
+        }
     }
 
     return NextResponse.json({ ok: true, capturadas, frames_disponibles: frames.length, ficha_id: fichaId });

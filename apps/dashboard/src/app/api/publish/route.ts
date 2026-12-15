@@ -29,7 +29,7 @@ import { resolvePublicationAI } from '@gestor/sync/meli-ai-helper';
 import { registrarAuditoria } from '@/lib/auditoria';
 import { checkPublishDuplicates, normalizeGtins, extractGtinCaps, checkConditionalGtinRequirement, mergeConditionalGtinCaps } from '@/lib/publish-duplicates';
 import { extractFiscalFromMeliAttributes, FISCAL_ATTR_IDS, IVA_VALUE_IDS, IEPS_VALUE_IDS, isValidSatKey } from '@/lib/meli-fiscal';
-import { toOriginalMeliUrl } from '@/lib/image-utils';
+import { toOriginalMeliUrl, resolvePublishableImageUrls } from '@/lib/image-utils';
 import sharp from 'sharp';
 
 export const dynamic = 'force-dynamic';
@@ -400,6 +400,7 @@ export async function POST(req: NextRequest) {
                     categoria, descripcion, codigo_universal, codigo_sat,
                     atributos_especificos, pais_origen,
                     peso_kg, largo_cm, ancho_cm, alto_cm,
+                    url_imagen, imagenes,
                     activo, es_obsoleto, publicacion_ml
                 `)
                 .eq('articulo_id', resolvedArticuloId)
@@ -1616,10 +1617,51 @@ export async function POST(req: NextRequest) {
         trace.paso_8_atributos_aun_faltantes = stillMissing;
 
         // -- 9. Construir el body del POST /items (UP o legacy) -----------------
-        // Imágenes efectivas: si no se enviaron, se heredan de la vidriera origen.
-        const effectivePictures: string[] = pictures.length > 0
+        // Imágenes efectivas: 1. request (pictures[]) -> 2. vidriera origen -> 3. fallback BD (artículo + ficha_imagenes).
+        let effectivePictures: string[] = pictures.length > 0
             ? pictures
             : (sourceData?.pictures?.length ? sourceData.pictures : []);
+
+        if (effectivePictures.length === 0 && resolvedArticuloId) {
+            const fichaImgRows: Array<{ url?: string | null; orden?: number | null }> = [];
+            if (ficha_id) {
+                const { data: imgs } = await supabaseAdmin
+                    .from('ficha_imagenes')
+                    .select('url, orden')
+                    .eq('ficha_id', ficha_id)
+                    .order('orden', { ascending: true });
+                if (Array.isArray(imgs)) fichaImgRows.push(...imgs);
+            } else {
+                const { data: fichas } = await supabaseAdmin
+                    .from('fichas_tecnicas')
+                    .select('id, ficha_imagenes(url, orden)')
+                    .eq('articulo_id', resolvedArticuloId);
+                for (const f of fichas || []) {
+                    if (Array.isArray((f as any).ficha_imagenes)) {
+                        fichaImgRows.push(...(f as any).ficha_imagenes);
+                    }
+                }
+                fichaImgRows.sort((a, b) => Number(a.orden ?? 0) - Number(b.orden ?? 0));
+            }
+            const fichaImgUrls = fichaImgRows.map((r) => r.url);
+            const fallbackPictures = resolvePublishableImageUrls(
+                [
+                    articulo?.url_imagen,
+                    ...fichaImgUrls,
+                    ...(Array.isArray(articulo?.imagenes) ? articulo.imagenes : []),
+                ],
+                process.env.NEXT_PUBLIC_SUPABASE_URL,
+                12,
+            );
+            if (fallbackPictures.length > 0) {
+                effectivePictures = fallbackPictures;
+                trace.paso_9_imagenes_fallback = {
+                    usado: true,
+                    total: fallbackPictures.length,
+                    fuente: fichaImgUrls.length > 0 ? 'articulo_y_ficha' : 'articulo',
+                };
+            }
+        }
 
         // IDs MeLi ya existentes, alineados con effectivePictures. Solo aplican
         // cuando heredamos de la vidriera origen (Flujo 1); las URLs externas del

@@ -76,3 +76,68 @@ export async function upscaleImage(url: string): Promise<string | null> {
         return null;
     }
 }
+
+const LIVE_PUBLIC_STORAGE_BUCKETS = new Set([
+    'ficha-imagenes',
+    'documentos-fuente',
+    'documents',
+    'fichas-pdf',
+    'fotos-egresos',
+]);
+
+/**
+ * Normaliza una ruta o URL de imagen hacia una URL HTTP(S) publicable en MeLi.
+ * Convierte rutas relativas de buckets públicos vivos de Supabase Storage y descarta
+ * rutas legacy huérfanas (ej. Artículos_Images/...) o textos de error.
+ */
+export function resolvePublishableImageUrl(
+    rawPath: string | null | undefined,
+    supabaseUrl: string | undefined = process.env.NEXT_PUBLIC_SUPABASE_URL,
+): string | null {
+    const trimmed = String(rawPath ?? '').trim();
+    if (!trimmed) return null;
+
+    if (/^https?:\/\//i.test(trimmed)) {
+        try {
+            const parsed = new URL(trimmed);
+            return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null;
+        } catch {
+            return null;
+        }
+    }
+
+    const slashIndex = trimmed.indexOf('/');
+    if (slashIndex <= 0) return null;
+
+    const bucket = trimmed.substring(0, slashIndex).trim();
+    const filePath = trimmed.substring(slashIndex + 1).replace(/^\/+/, '').trim();
+    if (!filePath || !LIVE_PUBLIC_STORAGE_BUCKETS.has(bucket)) return null;
+
+    const baseUrl = String(supabaseUrl ?? '').trim().replace(/\/+$/, '');
+    if (!baseUrl) return null;
+
+    const encodedPath = filePath.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+    if (!encodedPath) return null;
+
+    return `${baseUrl}/storage/v1/object/public/${bucket}/${encodedPath}`;
+}
+
+/**
+ * Normaliza, deduplica preservando orden y acota al máximo permitido por MeLi (12).
+ */
+export function resolvePublishableImageUrls(
+    candidates: Array<string | null | undefined>,
+    supabaseUrl: string | undefined = process.env.NEXT_PUBLIC_SUPABASE_URL,
+    maxCount = 12,
+): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of candidates) {
+        const resolved = resolvePublishableImageUrl(candidate, supabaseUrl);
+        if (!resolved || seen.has(resolved)) continue;
+        seen.add(resolved);
+        out.push(resolved);
+        if (out.length >= maxCount) break;
+    }
+    return out;
+}
