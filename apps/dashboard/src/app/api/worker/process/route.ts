@@ -374,8 +374,17 @@ async function handlePublishItem(job: any): Promise<void> {
     const _result = {
         item_id: json?.item_id || json?.trace?.paso_12_creacion?.item_id || null,
         user_product_id: json?.user_product_id || null,
-        precio: json?.price ?? json?.trace?.paso_5_1_precio_prepublicacion?.sale_price ?? null,
-        stock: json?.stock ?? null,
+        precio:
+            json?.price ??
+            json?.trace?.paso_11_body_final?.price ??
+            json?.trace?.paso_5_1_precio_prepublicacion?.sale_price ??
+            null,
+        stock:
+            json?.stock ??
+            json?.trace?.paso_12_meli_raw?.available_quantity ??
+            json?.trace?.paso_11_body_final?.available_quantity ??
+            json?.trace?.paso_4_stock?.stock ??
+            null,
         compat_enviadas: json?.trace?.paso_12_5_compatibilidades?.enviadas ?? 0,
         compat_creadas: json?.trace?.paso_12_5_compatibilidades?.created_compatibilities_count ?? null,
         compat_error: json?.trace?.paso_12_5_compatibilidades?.error ?? null,

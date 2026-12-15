@@ -1773,8 +1773,11 @@ export class MeliAdapter implements MarketplaceAdapter {
     /**
      * addCompatibilities — Escribe compatibilidades vehiculares de un ítem (autopartes).
      * POST /items/{id}/compatibilities o /user-products/{upId}/compatibilities.
-     * Chunking automático en bloques <= 200 (límite por request de Mercado Libre).
-     * creation_source se inyecta 'DEFAULT' si no viene.
+     * Chunking automático respetando límites de MeLi:
+     *   - products_families: máx. 10 por request (MeLi valida size between 0 and 10)
+     *   - products: máx. 200 por request
+     * Si un bloque de familias falla con HTTP 400, divide por modelo (y si persiste, 1 a 1)
+     * para aislar incompatibilidades puntuales sin perder el resto.
      */
     async addCompatibilities(accountId: string, itemId: string, payload: any, userProductId?: string | null, categoryId?: string | null): Promise<any> {
         const accessToken = await this.getAccessToken(accountId);
@@ -1782,7 +1785,8 @@ export class MeliAdapter implements MarketplaceAdapter {
             ? `https://api.mercadolibre.com/user-products/${userProductId}/compatibilities`
             : `https://api.mercadolibre.com/items/${itemId}/compatibilities`;
         const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
-        const MAX_CHUNK = 200;
+        const MAX_FAMILIES_CHUNK = 10;
+        const MAX_PRODUCTS_CHUNK = 200;
 
         const baseMeta: any = {};
         if (userProductId) {
@@ -1820,22 +1824,46 @@ export class MeliAdapter implements MarketplaceAdapter {
         let succeededChunks = 0;
         const warnings: string[] = [];
 
+        const postBody = async (body: any) => {
+            const resp = await axios.post(endpoint, body, { headers });
+            chunks++;
+            succeededChunks++;
+            lastData = resp.data || {};
+            if (typeof resp.data?.created_compatibilities_count === 'number') {
+                totalCreated += resp.data.created_compatibilities_count;
+            }
+            return resp.data;
+        };
+
+        const postSingleFamilies = async (fams: any[], labelPrefix: string) => {
+            for (const singleFam of fams) {
+                try {
+                    await postBody({ ...baseMeta, products_families: [singleFam] });
+                } catch (sErr: any) {
+                    const yr = (singleFam?.attributes || []).find((a: any) => a?.id === 'YEAR')?.value_name || '';
+                    warnings.push(`${labelPrefix}${yr ? ` ${yr}` : ''}: ${formatAxiosError(sErr)}`);
+                }
+            }
+        };
+
         const postFamilySlice = async (slice: any[], includeProducts?: any[]) => {
             const body: any = { ...baseMeta, products_families: slice };
             if (includeProducts && includeProducts.length > 0) {
                 body.products = includeProducts;
             }
             try {
-                const resp = await axios.post(endpoint, body, { headers });
-                chunks++;
-                succeededChunks++;
-                lastData = resp.data || {};
-                if (typeof resp.data?.created_compatibilities_count === 'number') {
-                    totalCreated += resp.data.created_compatibilities_count;
-                }
+                await postBody(body);
             } catch (err: any) {
                 const errDetail = formatAxiosError(err);
                 if (err?.response?.status === 400 && slice.length > 1) {
+                    if (includeProducts && includeProducts.length > 0) {
+                        try {
+                            await postBody({ ...baseMeta, products: includeProducts });
+                        } catch (prodErr: any) {
+                            warnings.push(`products(${includeProducts.length}): ${formatAxiosError(prodErr)}`);
+                        }
+                    }
+
                     const groups = new Map<string, any[]>();
                     for (const fam of slice) {
                         const gk = extractModelGroupKey(fam);
@@ -1843,64 +1871,43 @@ export class MeliAdapter implements MarketplaceAdapter {
                         list.push(fam);
                         groups.set(gk, list);
                     }
-                    if (includeProducts && includeProducts.length > 0) {
-                        try {
-                            const prodResp = await axios.post(endpoint, { ...baseMeta, products: includeProducts }, { headers });
-                            chunks++;
-                            succeededChunks++;
-                            lastData = prodResp.data || {};
-                            if (typeof prodResp.data?.created_compatibilities_count === 'number') {
-                                totalCreated += prodResp.data.created_compatibilities_count;
-                            }
-                        } catch (prodErr: any) {
-                            warnings.push(`products(${includeProducts.length}): ${formatAxiosError(prodErr)}`);
-                        }
-                    }
+
                     if (groups.size > 1) {
                         for (const [gk, groupSlice] of groups.entries()) {
                             try {
-                                const gResp = await axios.post(endpoint, { ...baseMeta, products_families: groupSlice }, { headers });
-                                chunks++;
-                                succeededChunks++;
-                                lastData = gResp.data || {};
-                                if (typeof gResp.data?.created_compatibilities_count === 'number') {
-                                    totalCreated += gResp.data.created_compatibilities_count;
-                                }
+                                await postBody({ ...baseMeta, products_families: groupSlice });
                             } catch (gErr: any) {
-                                warnings.push(`Modelo ${gk} (${groupSlice.length}): ${formatAxiosError(gErr)}`);
+                                if (gErr?.response?.status === 400 && groupSlice.length > 1) {
+                                    await postSingleFamilies(groupSlice, `Modelo ${gk}`);
+                                } else {
+                                    warnings.push(`Modelo ${gk} (${groupSlice.length}): ${formatAxiosError(gErr)}`);
+                                }
                             }
                         }
                         return;
                     }
+
+                    const singleGk = extractModelGroupKey(slice[0]);
+                    await postSingleFamilies(slice, `Modelo ${singleGk}`);
+                    return;
                 }
                 warnings.push(`Bloque (${slice.length}): ${errDetail}`);
             }
         };
 
         if (rawFamilies.length > 0) {
-            if (rawFamilies.length <= MAX_CHUNK && rawProducts.length <= MAX_CHUNK) {
-                await postFamilySlice(rawFamilies, rawProducts.length > 0 ? rawProducts : undefined);
-            } else {
-                for (let i = 0; i < rawFamilies.length; i += MAX_CHUNK) {
-                    const slice = rawFamilies.slice(i, i + MAX_CHUNK);
-                    const includeProds = i === 0 && rawProducts.length > 0 && rawProducts.length <= MAX_CHUNK ? rawProducts : undefined;
-                    await postFamilySlice(slice, includeProds);
-                }
+            for (let i = 0; i < rawFamilies.length; i += MAX_FAMILIES_CHUNK) {
+                const slice = rawFamilies.slice(i, i + MAX_FAMILIES_CHUNK);
+                const includeProds = i === 0 && rawProducts.length > 0 && rawProducts.length <= MAX_PRODUCTS_CHUNK ? rawProducts : undefined;
+                await postFamilySlice(slice, includeProds);
             }
         }
 
-        if (rawProducts.length > MAX_CHUNK || (rawFamilies.length === 0 && rawProducts.length > 0)) {
-            for (let i = 0; i < rawProducts.length; i += MAX_CHUNK) {
-                const slice = rawProducts.slice(i, i + MAX_CHUNK);
-                const body: any = { ...baseMeta, products: slice };
+        if (rawProducts.length > MAX_PRODUCTS_CHUNK || (rawFamilies.length === 0 && rawProducts.length > 0)) {
+            for (let i = 0; i < rawProducts.length; i += MAX_PRODUCTS_CHUNK) {
+                const slice = rawProducts.slice(i, i + MAX_PRODUCTS_CHUNK);
                 try {
-                    const resp = await axios.post(endpoint, body, { headers });
-                    chunks++;
-                    succeededChunks++;
-                    lastData = resp.data || {};
-                    if (typeof resp.data?.created_compatibilities_count === 'number') {
-                        totalCreated += resp.data.created_compatibilities_count;
-                    }
+                    await postBody({ ...baseMeta, products: slice });
                 } catch (err: any) {
                     warnings.push(`products(${slice.length}): ${formatAxiosError(err)}`);
                 }
