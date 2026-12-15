@@ -47,7 +47,7 @@ export async function POST(req: NextRequest) {
                     stock_publicado, logistic_type, permalink,
                     ultima_auditoria_precio_el, ultima_auditoria_precio_accion,
                     ultima_auditoria_pub_el, ultima_auditoria_pub_accion,
-                    marketplace_configs(account_name)
+                    marketplace_configs!publicaciones_externas_marketplace_id_fkey(account_name)
                 )
             `)
             .eq('articulo_id', articulo_id);

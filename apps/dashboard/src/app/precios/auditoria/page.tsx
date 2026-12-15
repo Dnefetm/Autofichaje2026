@@ -30,7 +30,7 @@ export default function AuditoriaPricingPage() {
                 .from('publication_pricing_drafts')
                 // seller_sku es la columna REAL. sku_fabricante no existe y hacia fallar
                 // la consulta completa (400), dejando la bandeja en Todo al dia.
-                .select('*, publicacion:publicaciones_externas(id, titulo, precio_venta, seller_sku, seller_custom_field, free_shipping, shipping_cost_monto, sync_disabled, category_id, marketplace:marketplace_configs(account_name))')
+                .select('*, publicacion:publicaciones_externas(id, titulo, precio_venta, seller_sku, seller_custom_field, free_shipping, shipping_cost_monto, sync_disabled, category_id, marketplace:marketplace_configs!publicaciones_externas_marketplace_id_fkey(account_name))')
                 .eq('pricing_review_status', 'pending')
                 .range(from, from + PAGE - 1);
 

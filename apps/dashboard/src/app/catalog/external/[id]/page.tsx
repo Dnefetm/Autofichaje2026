@@ -633,7 +633,7 @@ export default function PublicacionDetailPage({ params }: { params: Promise<{ id
         try {
             const { data: pubData } = await supabase
                 .from('publicaciones_externas')
-                .select(`*, marketplace:marketplace_configs(id, account_name), sale_price_calculated, pricing_status, last_calc_at, publication_pricing_drafts(*)`)
+                .select(`*, marketplace:marketplace_configs!publicaciones_externas_marketplace_id_fkey(id, account_name), sale_price_calculated, pricing_status, last_calc_at, publication_pricing_drafts(*)`)
                 .eq('id', id)
                 .single();
 
