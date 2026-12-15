@@ -40,8 +40,9 @@ export async function GET(req: NextRequest) {
                 .from('jobs')
                 .select('id, status, payload, attempts, error_log, created_at, processed_at')
                 .eq('type', 'publish_item')
+                .gte('created_at', sinceIso)
                 .order('created_at', { ascending: false })
-                .limit(30),
+                .limit(50),
             supabaseAdmin
                 .from('jobs')
                 .select('id', { count: 'exact', head: true })
@@ -54,10 +55,11 @@ export async function GET(req: NextRequest) {
                 .eq('status', 'processing'),
             supabaseAdmin
                 .from('jobs')
-                .select('id', { count: 'exact', head: true })
+                .select('id, status, payload, created_at')
                 .eq('type', 'publish_item')
                 .eq('status', 'completed')
-                .gte('created_at', sinceIso),
+                .gte('created_at', sinceIso)
+                .limit(200),
             supabaseAdmin
                 .from('jobs')
                 .select('id', { count: 'exact', head: true })
@@ -69,6 +71,88 @@ export async function GET(req: NextRequest) {
         if (recentRes.error) {
             return NextResponse.json({ ok: false, error: recentRes.error.message }, { status: 500 });
         }
+
+        const recentJobs = (recentRes.data || []) as any[];
+        const completed24h = (completedRes.data || []) as any[];
+        const jobArtIds = Array.from(
+            new Set(
+                [...recentJobs, ...completed24h]
+                    .map((j) => String(j?.payload?.articulo_id || '').trim())
+                    .filter(Boolean),
+            ),
+        );
+
+        const skuPorArt = new Map<string, string>();
+        const alivePairSet = new Set<string>(); // `${articulo_id}||${marketplace_id}`
+        const closedPairLatest = new Map<string, { ts: number; deletedSub: boolean }>();
+        const closedByItemId = new Set<string>();
+
+        if (jobArtIds.length > 0) {
+            const [{ data: arts }, { data: pubMaps }] = await Promise.all([
+                supabaseAdmin
+                    .from('articulos')
+                    .select('articulo_id, modelo')
+                    .in('articulo_id', jobArtIds),
+                supabaseAdmin
+                    .from('mapeo_publicacion_articulo')
+                    .select('articulo_id, publicaciones_externas!inner(external_item_id, marketplace_id, status_externo, sub_status, actualizado_el)')
+                    .in('articulo_id', jobArtIds),
+            ]);
+
+            for (const a of (arts || []) as any[]) {
+                if (a?.articulo_id && a?.modelo) skuPorArt.set(String(a.articulo_id), String(a.modelo));
+            }
+            for (const m of (pubMaps || []) as any[]) {
+                const pe = m?.publicaciones_externas;
+                const artId = String(m?.articulo_id || '');
+                const mktId = String(pe?.marketplace_id || '');
+                const extId = String(pe?.external_item_id || '');
+                const st = String(pe?.status_externo || '');
+                const sub: string[] = Array.isArray(pe?.sub_status) ? pe.sub_status : [];
+                if (!artId || !mktId) continue;
+                const pair = `${artId}||${mktId}`;
+                if (['active', 'paused', 'under_review'].includes(st)) {
+                    alivePairSet.add(pair);
+                } else if (st === 'closed') {
+                    if (extId) closedByItemId.add(extId);
+                    const ts = pe?.actualizado_el ? new Date(pe.actualizado_el).getTime() : 0;
+                    const prev = closedPairLatest.get(pair);
+                    const isDel = sub.includes('deleted');
+                    if (!prev || ts >= prev.ts) {
+                        closedPairLatest.set(pair, { ts, deletedSub: isDel || Boolean(prev?.deletedSub) });
+                    }
+                }
+            }
+        }
+
+        const isDeletedJob = (j: any): boolean => {
+            if (j?.status !== 'completed') return false;
+            const pl = j?.payload || {};
+            if (pl._deleted_at) return true;
+            const resItemId = pl?._result?.item_id ? String(pl._result.item_id) : '';
+            if (resItemId && closedByItemId.has(resItemId)) return true;
+            const artId = String(pl?.articulo_id || '');
+            const mktId = String(pl?.marketplace_id || '');
+            if (!artId || !mktId) return false;
+            const pair = `${artId}||${mktId}`;
+            if (alivePairSet.has(pair)) return false;
+            const closedInfo = closedPairLatest.get(pair);
+            if (!closedInfo) return false;
+            const jobTs = j?.created_at ? new Date(j.created_at).getTime() : 0;
+            return closedInfo.deletedSub || closedInfo.ts >= jobTs;
+        };
+
+        const visibleJobs = recentJobs
+            .filter((j) => !isDeletedJob(j))
+            .slice(0, 30)
+            .map((j) => {
+                const artId = String(j?.payload?.articulo_id || '');
+                return {
+                    ...j,
+                    sku: (artId && skuPorArt.get(artId)) || null,
+                };
+            });
+        const aliveCompletedCount = completed24h.filter((j) => !isDeletedJob(j)).length;
 
         const publicados: Record<string, string[]> = {};
         const publicados_detalle: Record<string, Array<{ id: string; external_item_id: string; marketplace_id: string }>> = {};
@@ -108,15 +192,32 @@ export async function GET(req: NextRequest) {
             counts: {
                 pending: pendingRes.count ?? 0,
                 processing: processingRes.count ?? 0,
-                completed: completedRes.count ?? 0,
+                completed: aliveCompletedCount,
                 failed: failedRes.count ?? 0,
             },
-            jobs: recentRes.data || [],
+            jobs: visibleJobs,
             publicados,
             publicados_detalle,
         });
     } catch (e: any) {
         return NextResponse.json({ ok: false, error: e?.message || 'Error consultando cola' }, { status: 500 });
+    }
+}
+
+export async function DELETE() {
+    try {
+        const { data, error } = await supabaseAdmin
+            .from('jobs')
+            .delete()
+            .eq('type', 'publish_item')
+            .in('status', ['completed', 'failed'])
+            .select('id');
+        if (error) {
+            return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+        }
+        return NextResponse.json({ ok: true, cleared: (data || []).length });
+    } catch (e: any) {
+        return NextResponse.json({ ok: false, error: e?.message || 'Error limpiando historial' }, { status: 500 });
     }
 }
 

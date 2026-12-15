@@ -55,6 +55,7 @@ interface LoteProgress {
 
 interface PublishJob {
     id: string;
+    sku?: string | null;
     status: string;
     payload: any;
     attempts: number;
@@ -221,6 +222,18 @@ export default function PublicarDaiPage() {
             }
         } catch {
             // No bloquear la pantalla si falla refresco de cola
+        } finally {
+            setLoadingQueue(false);
+        }
+    }
+
+    async function limpiarHistorialCola() {
+        setLoadingQueue(true);
+        try {
+            await fetch('/api/publish/batch', { method: 'DELETE' });
+            await cargarCola(selectedAccounts, filas);
+        } catch {
+            // Ignorar error de red transitorio
         } finally {
             setLoadingQueue(false);
         }
@@ -1403,9 +1416,16 @@ export default function PublicarDaiPage() {
                                 <span className="px-2 py-0.5 rounded bg-[var(--err)]/10 text-[var(--err)]">Fallidos: {queueCounts.failed}</span>
                             </div>
                         </div>
-                        <Btn size="sm" variant="ghost" onClick={() => cargarCola()} loading={loadingQueue} disabled={selectedAccounts.length === 0}>
-                            <RefreshCw className="w-3.5 h-3.5 mr-1" /> Actualizar cola
-                        </Btn>
+                        <div className="flex items-center gap-2">
+                            {(queueCounts.completed > 0 || queueCounts.failed > 0) && (
+                                <Btn size="sm" variant="ghost" onClick={limpiarHistorialCola} loading={loadingQueue}>
+                                    <X className="w-3.5 h-3.5 mr-1" /> Limpiar historial
+                                </Btn>
+                            )}
+                            <Btn size="sm" variant="ghost" onClick={() => cargarCola()} loading={loadingQueue} disabled={selectedAccounts.length === 0}>
+                                <RefreshCw className="w-3.5 h-3.5 mr-1" /> Actualizar cola
+                            </Btn>
+                        </div>
                     </div>
 
                     {queueJobs.length === 0 ? (
@@ -1415,7 +1435,7 @@ export default function PublicarDaiPage() {
                             <table className="w-full text-left text-xs">
                                 <thead className="bg-[var(--bg)] text-[var(--text-muted)] border-b border-[var(--border)]">
                                     <tr>
-                                        <th className="px-3 py-1.5 uppercase">Artículo / Tienda</th>
+                                        <th className="px-3 py-1.5 uppercase">SKU / Artículo / Tienda</th>
                                         <th className="px-3 py-1.5 uppercase">Estado</th>
                                         <th className="px-3 py-1.5 uppercase">Intentos</th>
                                         <th className="px-3 py-1.5 uppercase">Resultado / Detalle</th>
@@ -1427,7 +1447,10 @@ export default function PublicarDaiPage() {
                                         return (
                                             <tr key={j.id}>
                                                 <td className="px-3 py-1.5 font-mono">
-                                                    <div>{j.payload?.articulo_id || j.payload?.source_item_id || j.id.slice(0, 8)}</div>
+                                                    {j.sku && <div className="font-bold text-[var(--text)]">{j.sku}</div>}
+                                                    <div className="text-[11px] text-[var(--text-muted)]">
+                                                        {j.payload?.articulo_id || j.payload?.source_item_id || j.id.slice(0, 8)}
+                                                    </div>
                                                     {j.payload?.marketplace_id && (
                                                         <div className="text-[10px] text-[var(--text-faint)] font-sans">
                                                             {mktShortName(j.payload.marketplace_id) || j.payload.marketplace_id.slice(0, 8)}

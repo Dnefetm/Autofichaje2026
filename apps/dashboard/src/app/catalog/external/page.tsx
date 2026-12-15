@@ -1155,7 +1155,12 @@ export default function VirtualCatalogPage() {
                 if (searchErr) throw searchErr;
                 if (seq !== requestSeq.current) return; // respuesta obsoleta: ignorar
                 setLoadError(null);
-                const rows = (searchData as any[]) || [];
+                const rawRows = (searchData as any[]) || [];
+                // Respetar filtro de estado por defecto: no mostrar publicaciones cerradas/eliminadas salvo filtro explícito
+                const hideClosed = !filters.statusExterno.includes('closed') && !filters.posiblesEliminadas;
+                const rows = hideClosed
+                    ? rawRows.filter((r) => r?.status_externo !== 'closed')
+                    : rawRows;
                 // Enriquecer resultados con datos de auditoría y precio sugerido por motor
                 if (rows.length > 0) {
                     const ids = rows.map(r => r.id);
@@ -1176,7 +1181,11 @@ export default function VirtualCatalogPage() {
                     }
                 }
                 setListings(rows);
-                setTotalCount(rows[0]?.total_count ? Number(rows[0].total_count) : rows.length);
+                setTotalCount(
+                    hideClosed
+                        ? rows.length
+                        : (rawRows[0]?.total_count ? Number(rawRows[0].total_count) : rows.length),
+                );
                 return;
             }
 

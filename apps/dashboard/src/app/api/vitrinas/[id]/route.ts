@@ -244,6 +244,46 @@ export async function DELETE(
             });
         }
 
+        // Marcar los jobs `publish_item` completados asociados para ocultarlos de la cola reciente
+        try {
+            const updatedPubIds = (updatedPubs || []).map((p: any) => p.id).filter(Boolean);
+            const { data: pubMaps } = updatedPubIds.length > 0
+                ? await supabaseAdmin
+                    .from('mapeo_publicacion_articulo')
+                    .select('articulo_id')
+                    .in('publicacion_id', updatedPubIds)
+                : { data: [] };
+            const mappedArtIds = new Set(
+                ((pubMaps || []) as any[]).map((m) => String(m.articulo_id || '').trim()).filter(Boolean),
+            );
+            const deletedItemSet = new Set(processedIds);
+
+            const { data: candJobs } = await supabaseAdmin
+                .from('jobs')
+                .select('id, payload')
+                .eq('type', 'publish_item')
+                .eq('status', 'completed')
+                .eq('payload->>marketplace_id', pub.marketplace_id)
+                .order('created_at', { ascending: false })
+                .limit(50);
+
+            const nowIso = new Date().toISOString();
+            for (const j of (candJobs || []) as any[]) {
+                const pl = j.payload || {};
+                const resItemId = pl?._result?.item_id ? String(pl._result.item_id) : '';
+                const artId = pl?.articulo_id ? String(pl.articulo_id) : '';
+                const matchByItem = resItemId && deletedItemSet.has(resItemId);
+                const matchByArt = artId && mappedArtIds.has(artId);
+                if (!matchByItem && !matchByArt) continue;
+                await supabaseAdmin
+                    .from('jobs')
+                    .update({ payload: { ...pl, _deleted_at: nowIso } })
+                    .eq('id', j.id);
+            }
+        } catch {
+            // Best-effort: nunca fallar la eliminación ya confirmada en MeLi
+        }
+
         return NextResponse.json({ ok: true, deleted_items: processedIds });
     } catch (err: any) {
         const msg =
