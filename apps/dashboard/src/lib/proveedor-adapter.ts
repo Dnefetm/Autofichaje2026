@@ -65,6 +65,8 @@ export function limpiarSku(raw: unknown): string {
 /**
  * Canoniza el código base de Wurth: quita el prefijo de canal 90/91 y estandariza
  * a ceros a la izquierda. Ej. '90537 826 873' y '91537 826 873' → '00537826873'.
+ * IMPORTANTE: Mantener sincronizada con SQL `public.fn_sku_norm(p_sku text)` en
+ * `supabase/migrations/20261028_politica_stock.sql` y `20261215000001_fix_fn_stock_publicable_text.sql`.
  */
 export function skuBaseWurth(raw: unknown): string {
     let s = String(raw ?? '').trim().replace(/\s+/g, '');

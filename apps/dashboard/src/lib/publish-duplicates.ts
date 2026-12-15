@@ -64,7 +64,7 @@ export function normalizeGtins(raw: string | null | undefined): {
     }
     const tokens = raw
         .split(/[\s,;]+/)
-        .map(t => t.trim())
+        .map(t => t.trim().replace(/^'+/, ''))
         .filter(Boolean);
 
     const list: string[] = [];

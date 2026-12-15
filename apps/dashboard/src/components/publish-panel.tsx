@@ -18,13 +18,11 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
-import { toHighResMeliUrl, meetsMeliSize } from '@/lib/image-utils';
+import { toHighResMeliUrl, meetsMeliSize, resolvePublishableImageUrl } from '@/lib/image-utils';
 import { AccountDuplicateStatus, CategoryGtinCaps, MatchReason, normalizeGtins } from '@/lib/publish-duplicates';
 import { MeliFiscalAttributes, SAT_MEASURE_PRESETS, IEPS_RATES, isValidSatKey } from '@/lib/meli-fiscal';
 import { toast } from 'sonner';
 import { CatalogComparePanel } from '@/components/catalog-compare-panel';
-
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
 
 const DEFAULT_EMPTY_GTIN_REASONS = [
     { id: '17055159', name: 'El producto es un kit o un pack' },
@@ -42,18 +40,6 @@ function formatMatchReasonLabel(reason: MatchReason): string {
         case 'different_pack': return 'Ya existe en otra presentación / piezas';
         case 'shared_gtin': return 'GTIN compartido con otro SKU — posible error de datos en kit';
     }
-}
-
-// Convierte una ruta relativa de Storage ("Bucket/file.jpg") a URL pública.
-// Las imágenes de articulos.imagenes llegan como rutas relativas, no http.
-function getPublicImageUrl(rawPath: string | null | undefined): string | null {
-    if (!rawPath) return null;
-    if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) return rawPath;
-    const slashIndex = rawPath.indexOf('/');
-    if (slashIndex === -1) return null;
-    const bucket = rawPath.substring(0, slashIndex);
-    const filePath = rawPath.substring(slashIndex + 1);
-    return `${SUPABASE_URL}/storage/v1/object/public/${bucket}/${encodeURIComponent(filePath)}`;
 }
 
 // -- Tipos --------------------------------------------------------------------
@@ -481,7 +467,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     // Antes quedaban solo como "sugerencias" y la publicación salía sin fotografías.
     useEffect(() => {
         const validUrls = imagenesBase
-            .map(getPublicImageUrl)
+            .map((p) => resolvePublishableImageUrl(p))
             .filter((u): u is string => !!u);
         setPreloadedSuggestions(validUrls);
         setImages(prev => {

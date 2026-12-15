@@ -18,18 +18,7 @@ import VincularVitrinaModal from '@/components/vincular-vitrina-modal';
 import RellenarDesdeFichaModal from '@/components/rellenar-desde-ficha-modal';
 import EnrichReviewModal from '@/components/enrich-review-modal';
 import { ArticleEditForm } from '@/components/article-edit-form';
-
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-
-function getPublicImageUrl(rawPath: string | null | undefined): string | null {
-    if (!rawPath) return null;
-    if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) return rawPath;
-    const slashIndex = rawPath.indexOf('/');
-    if (slashIndex === -1) return null;
-    const bucket = rawPath.substring(0, slashIndex);
-    const filePath = rawPath.substring(slashIndex + 1);
-    return `${SUPABASE_URL}/storage/v1/object/public/${bucket}/${encodeURIComponent(filePath)}`;
-}
+import { resolvePublishableImageUrl } from '@/lib/image-utils';
 
 // Estados de la ficha técnica (asociación artículo ↔ fichas_tecnicas)
 const FICHA_ESTADO: Record<string, { label: string; color: string }> = {
@@ -186,7 +175,7 @@ export default function ArticuloDetailPage() {
     const isMapped = linkedPubs.length > 0;
     const fichas = Array.isArray(product.fichas_tecnicas) ? product.fichas_tecnicas : [];
     const rawImage = product.imagenes?.[0] || product.url_imagen || null;
-    const image = getPublicImageUrl(rawImage);
+    const image = resolvePublishableImageUrl(rawImage);
 
     const boolFields = [
         { label: 'Es Full', value: product.es_full },
@@ -529,7 +518,7 @@ export default function ArticuloDetailPage() {
                         modelo: product.modelo || null,
                         codigo_universal: product.codigo_universal || null,
                         caja_madre: product.caja_madre || null,
-                        thumbnail: getPublicImageUrl(product.imagenes?.[0] || product.url_imagen || null),
+                        thumbnail: resolvePublishableImageUrl(product.imagenes?.[0] || product.url_imagen || null),
                     }}
                     onClose={() => setShowVincularVitrina(false)}
                     onSuccess={() => { setShowVincularVitrina(false); fetchProduct(true); }}

@@ -26,3 +26,4 @@ id_ed25519.pub
 .github_token
 
 supabase/.temp/
+tmp/

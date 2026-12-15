@@ -5,26 +5,7 @@ import { cn } from '@/lib/utils';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { dashboardService } from '@/lib/dashboard-service';
-
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-
-/**
- * Convierte un path relativo de Storage (ej: "Articulos_Images/file.jpg")
- * a una URL publica completa de Supabase Storage.
- * Si ya es una URL completa (http/https), la retorna tal cual.
- */
-function getPublicImageUrl(rawPath: string | null | undefined): string | null {
-    if (!rawPath) return null;
-    // Si ya es URL completa, retornar tal cual
-    if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) return rawPath;
-    // Path relativo: "Bucket/file.jpg" -> URL publica
-    // El primer segmento es el bucket name
-    const slashIndex = rawPath.indexOf('/');
-    if (slashIndex === -1) return null;
-    const bucket = rawPath.substring(0, slashIndex);
-    const filePath = rawPath.substring(slashIndex + 1);
-    return `${SUPABASE_URL}/storage/v1/object/public/${bucket}/${encodeURIComponent(filePath)}`;
-}
+import { resolvePublishableImageUrl } from '@/lib/image-utils';
 
 // Estados de la ficha técnica (asociación artículo ↔ fichas_tecnicas)
 const FICHA_ESTADO: Record<string, { label: string; color: string }> = {
@@ -60,7 +41,7 @@ export function SkuCard({
     const newStock = isNaN(parsedInput) ? 0 : Math.max(0, parsedInput);
 
     const rawImage = product.imagenes?.[0] || null;
-    const image = getPublicImageUrl(rawImage);
+    const image = resolvePublishableImageUrl(rawImage);
 
     const mapeos = Array.isArray(product.mapeo_publicacion_articulo)
         ? product.mapeo_publicacion_articulo
