@@ -205,7 +205,7 @@ export default function PromptProfilesPage() {
                 language: formLanguage || 'es-MX',
                 is_default: formIsDefault,
                 categoria: effectiveCategoria || null,
-                ...(editingId && !effectiveCategoria ? { clear_overrides: true } : {}),
+                ...(editingId ? { clear_overrides: true } : {}),
             };
             if (expertMode && formExpertPrompt.trim()) {
                 body.system_prompt = formExpertPrompt.trim();

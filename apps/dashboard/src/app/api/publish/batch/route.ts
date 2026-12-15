@@ -21,6 +21,13 @@ export const maxDuration = 60;
 export async function GET(req: NextRequest) {
     try {
         const accountId = (req.nextUrl.searchParams.get('account_id') || '').trim();
+        const rawAccounts = (req.nextUrl.searchParams.get('account_ids') || '').trim();
+        const accountIds = Array.from(
+            new Set([
+                ...(accountId ? [accountId] : []),
+                ...(rawAccounts ? rawAccounts.split(',').map((s) => s.trim()).filter(Boolean) : []),
+            ]),
+        ).slice(0, 20);
         const rawIds = (req.nextUrl.searchParams.get('articulo_ids') || '').trim();
         const articuloIds = rawIds
             ? rawIds.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 200)
@@ -64,18 +71,19 @@ export async function GET(req: NextRequest) {
         }
 
         const publicados: Record<string, string[]> = {};
-        const publicados_detalle: Record<string, Array<{ id: string; external_item_id: string }>> = {};
-        if (accountId && articuloIds.length > 0) {
+        const publicados_detalle: Record<string, Array<{ id: string; external_item_id: string; marketplace_id: string }>> = {};
+        if (accountIds.length > 0 && articuloIds.length > 0) {
             const { data: maps } = await supabaseAdmin
                 .from('mapeo_publicacion_articulo')
                 .select('articulo_id, publicaciones_externas!inner(id, external_item_id, status_externo, marketplace_id)')
                 .in('articulo_id', articuloIds)
-                .eq('publicaciones_externas.marketplace_id', accountId);
+                .in('publicaciones_externas.marketplace_id', accountIds);
 
             for (const m of (maps || []) as any[]) {
                 const st = m?.publicaciones_externas?.status_externo;
                 const pubId = m?.publicaciones_externas?.id;
                 const extId = m?.publicaciones_externas?.external_item_id;
+                const mktId = m?.publicaciones_externas?.marketplace_id || '';
                 const artId = m?.articulo_id;
                 if (!artId || !extId) continue;
                 if (['active', 'paused', 'under_review'].includes(st)) {
@@ -84,7 +92,11 @@ export async function GET(req: NextRequest) {
                     if (pubId) {
                         if (!publicados_detalle[artId]) publicados_detalle[artId] = [];
                         if (!publicados_detalle[artId].some((x) => x.external_item_id === extId)) {
-                            publicados_detalle[artId].push({ id: String(pubId), external_item_id: String(extId) });
+                            publicados_detalle[artId].push({
+                                id: String(pubId),
+                                external_item_id: String(extId),
+                                marketplace_id: String(mktId),
+                            });
                         }
                     }
                 }

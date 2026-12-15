@@ -358,19 +358,37 @@ results.errors.push(`Fatal: ${err.message}`);
 }
 
 async function handlePublishItem(job: any): Promise<void> {
-// Llama al motor de publicación EN MEMORIA (no HTTP externo): evita duplicar
-// la función serverless en Vercel y el doble cobro de Active CPU.
-const { POST: publishPost } = await import('@/app/api/publish/route');
-const req = new NextRequest('http://localhost/api/publish', {
-method: 'POST',
-headers: { 'Content-Type': 'application/json' },
-body: JSON.stringify(job.payload || {}),
-});
-const res = await publishPost(req);
-if (res.status >= 400) {
-const json = await res.json().catch(() => ({}));
-throw new Error(`PUBLISH_FAILED status=${res.status}: ${json?.error || json?.message || 'error desconocido'}`);
-}
+    // Llama al motor de publicación EN MEMORIA (no HTTP externo): evita duplicar
+    // la función serverless en Vercel y el doble cobro de Active CPU.
+    const { POST: publishPost } = await import('@/app/api/publish/route');
+    const req = new NextRequest('http://localhost/api/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(job.payload || {}),
+    });
+    const res = await publishPost(req);
+    const json = await res.json().catch(() => ({}));
+    if (res.status >= 400) {
+        throw new Error(`PUBLISH_FAILED status=${res.status}: ${json?.error || json?.message || 'error desconocido'}`);
+    }
+    const _result = {
+        item_id: json?.item_id || json?.trace?.paso_12_creacion?.item_id || null,
+        user_product_id: json?.user_product_id || null,
+        precio: json?.price ?? json?.trace?.paso_5_1_precio_prepublicacion?.sale_price ?? null,
+        stock: json?.stock ?? null,
+        compat_enviadas: json?.trace?.paso_12_5_compatibilidades?.enviadas ?? 0,
+        compat_creadas: json?.trace?.paso_12_5_compatibilidades?.created_compatibilities_count ?? null,
+        compat_error: json?.trace?.paso_12_5_compatibilidades?.error ?? null,
+        compat_warnings: json?.trace?.paso_12_5_compatibilidades?.warnings ?? [],
+    };
+    try {
+        await supabaseAdmin
+            .from('jobs')
+            .update({ payload: { ...(job.payload || {}), _result } })
+            .eq('id', job.id);
+    } catch {
+        // Best-effort: nunca fallar un job publicado por guardar _result
+    }
 }
 
 // Fase 1 (catálogo): reintenta el optin cuando la tradicional estaba en paused

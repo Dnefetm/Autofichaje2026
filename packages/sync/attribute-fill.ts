@@ -76,6 +76,16 @@ function deriveByAttrId(attrId: string, d: ProductData): string | null {
     }
 }
 
+function escapeRegExp(s: string): string {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesWholeWord(haystack: string, needle: string): boolean {
+    if (!needle || needle.length < 3) return false;
+    const re = new RegExp(`(?:^|[^a-z0-9áéíóúñü])${escapeRegExp(needle)}(?:$|[^a-z0-9áéíóúñü])`, 'i');
+    return re.test(haystack);
+}
+
 export function fillOptionalFromData(
     optionalAttrs: OptionalAttr[],
     data: ProductData,
@@ -89,12 +99,14 @@ export function fillOptionalFromData(
 
     for (const attr of optionalAttrs) {
         if (!attr || !attr.id) continue;
+        // Nunca autoadivinar booleanos (evita falsos positivos con "no"/"si" dentro de texto)
+        if (attr.type === 'boolean') continue;
 
         if (attr.values && attr.values.length > 0) {
-            // Lista cerrada: rellenar SOLO si una opción aparece literalmente en los datos.
+            // Lista cerrada: rellenar SOLO si una opción aparece como palabra completa en los datos.
             const match = attr.values.find(v => {
                 const vn = norm(v.name);
-                return vn.length >= 2 && hay.includes(vn);
+                return matchesWholeWord(hay, vn);
             });
             if (match) filled.push({ id: attr.id, value_id: match.id, value_name: match.name });
         } else {

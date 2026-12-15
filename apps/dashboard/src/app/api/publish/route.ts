@@ -26,6 +26,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { MeliAdapter } from '@gestor/adapters/meli';
 import { resolvePublicationAI } from '@gestor/sync/meli-ai-helper';
+import { filterOptionalAttrs, fillOptionalFromData } from '@gestor/sync/attribute-fill';
 import { registrarAuditoria } from '@/lib/auditoria';
 import { checkPublishDuplicates, normalizeGtins, extractGtinCaps, checkConditionalGtinRequirement, mergeConditionalGtinCaps } from '@/lib/publish-duplicates';
 import { extractFiscalFromMeliAttributes, FISCAL_ATTR_IDS, IVA_VALUE_IDS, IEPS_VALUE_IDS, isValidSatKey } from '@/lib/meli-fiscal';
@@ -1546,6 +1547,40 @@ export async function POST(req: NextRequest) {
             ...attributes,
             ...validatedAIAttrs.filter(a => !mappedIds.has(a.id)),
         ];
+
+        // Relleno determinístico de atributos técnicos opcionales (sin alucinar, ni medidas de caja en autopartes)
+        const existingAttrIds = new Set(allAttributes.map((a: any) => a.id));
+        const atribEspSinCompat =
+            resolved.atributos_especificos && typeof resolved.atributos_especificos === 'object'
+                ? { ...(resolved.atributos_especificos as any), compatibilidades: undefined }
+                : undefined;
+        const autoOptAttrs = fillOptionalFromData(
+            filterOptionalAttrs(optionalAttrs),
+            {
+                nombre: resolved.nombre || '',
+                marca: resolved.marca || '',
+                modelo: resolved.modelo || '',
+                variante: resolved.variante || undefined,
+                descripcion: resolved.descripcion || undefined,
+                materiales: resolved.materiales || undefined,
+                atributos_especificos: atribEspSinCompat,
+                ...(isAutomotiveCategory
+                    ? {}
+                    : {
+                          peso_kg: resolved.peso_kg ?? undefined,
+                          largo_cm: resolved.largo_cm ?? undefined,
+                          ancho_cm: resolved.ancho_cm ?? undefined,
+                          alto_cm: resolved.alto_cm ?? undefined,
+                      }),
+            },
+        ).filter((a) => !existingAttrIds.has(a.id));
+        if (autoOptAttrs.length > 0) {
+            allAttributes.push(...autoOptAttrs);
+        }
+        trace.paso_8_optional_auto = {
+            count: autoOptAttrs.length,
+            ids: autoOptAttrs.map((a) => a.id),
+        };
         // Aplicar attribute_overrides del usuario (sobreescriben/adicionan tras el AI)
         if (attribute_overrides.length > 0) {
             for (const rawOv of attribute_overrides) {
@@ -2082,9 +2117,13 @@ export async function POST(req: NextRequest) {
                     created_compatibilities_count: compRes?.created_compatibilities_count ?? null,
                     chunks: compRes?.chunks ?? 1,
                     stats: (effectiveCompatibilities as any)?.stats ?? undefined,
+                    ...(Array.isArray(compRes?.warnings) && compRes.warnings.length > 0 ? { warnings: compRes.warnings } : {}),
                 };
             } catch (compErr: any) {
-                trace.paso_12_5_compatibilidades = { error: compErr.message || String(compErr) };
+                trace.paso_12_5_compatibilidades = {
+                    error: compErr.message || String(compErr),
+                    meli_error: compErr?.response?.data ?? null,
+                };
             }
         } else if (compatResolveErr) {
             trace.paso_12_5_compatibilidades = { error: `resolveCompatibilityFamilies: ${compatResolveErr}` };

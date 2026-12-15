@@ -1797,31 +1797,95 @@ export class MeliAdapter implements MarketplaceAdapter {
             ? payload.products_families.map((f: any) => ({ creation_source: 'DEFAULT', ...f }))
             : [];
 
-        // Si ambos arrays caben en 1 request, mantener 1 sola llamada idéntica a la original
-        if (rawProducts.length <= MAX_CHUNK && rawFamilies.length <= MAX_CHUNK) {
-            const body: any = { ...baseMeta };
-            if (Array.isArray(payload?.products)) body.products = rawProducts;
-            if (Array.isArray(payload?.products_families)) body.products_families = rawFamilies;
-            const resp = await axios.post(endpoint, body, { headers });
-            return { ...resp.data, chunks: 1 };
-        }
+        const formatAxiosError = (err: any): string => {
+            const data = err?.response?.data;
+            if (data && typeof data === 'object') {
+                return data.message ? `${data.message} (${JSON.stringify(data)})` : JSON.stringify(data);
+            }
+            return err?.message || String(err);
+        };
 
-        // Chunking secuencial > 200 para evitar rechazo HTTP 400 de MeLi
+        const extractModelGroupKey = (fam: any): string => {
+            const attrs: any[] = Array.isArray(fam?.attributes) ? fam.attributes : [];
+            const brand = attrs.find((a) => a?.id === 'BRAND');
+            const model = attrs.find((a) => a?.id === 'CAR_AND_VAN_MODEL');
+            const bKey = brand?.value_id ? String(brand.value_id) : String(brand?.value_name || '');
+            const mKey = model?.value_id ? String(model.value_id) : String(model?.value_name || '');
+            return `${bKey}||${mKey}`;
+        };
+
         let totalCreated = 0;
         let lastData: any = {};
         let chunks = 0;
+        let succeededChunks = 0;
+        const warnings: string[] = [];
 
-        for (let i = 0; i < rawFamilies.length; i += MAX_CHUNK) {
-            const slice = rawFamilies.slice(i, i + MAX_CHUNK);
+        const postFamilySlice = async (slice: any[], includeProducts?: any[]) => {
             const body: any = { ...baseMeta, products_families: slice };
-            if (i === 0 && rawProducts.length > 0 && rawProducts.length <= MAX_CHUNK) {
-                body.products = rawProducts;
+            if (includeProducts && includeProducts.length > 0) {
+                body.products = includeProducts;
             }
-            const resp = await axios.post(endpoint, body, { headers });
-            chunks++;
-            lastData = resp.data || {};
-            if (typeof resp.data?.created_compatibilities_count === 'number') {
-                totalCreated += resp.data.created_compatibilities_count;
+            try {
+                const resp = await axios.post(endpoint, body, { headers });
+                chunks++;
+                succeededChunks++;
+                lastData = resp.data || {};
+                if (typeof resp.data?.created_compatibilities_count === 'number') {
+                    totalCreated += resp.data.created_compatibilities_count;
+                }
+            } catch (err: any) {
+                const errDetail = formatAxiosError(err);
+                if (err?.response?.status === 400 && slice.length > 1) {
+                    const groups = new Map<string, any[]>();
+                    for (const fam of slice) {
+                        const gk = extractModelGroupKey(fam);
+                        const list = groups.get(gk) || [];
+                        list.push(fam);
+                        groups.set(gk, list);
+                    }
+                    if (includeProducts && includeProducts.length > 0) {
+                        try {
+                            const prodResp = await axios.post(endpoint, { ...baseMeta, products: includeProducts }, { headers });
+                            chunks++;
+                            succeededChunks++;
+                            lastData = prodResp.data || {};
+                            if (typeof prodResp.data?.created_compatibilities_count === 'number') {
+                                totalCreated += prodResp.data.created_compatibilities_count;
+                            }
+                        } catch (prodErr: any) {
+                            warnings.push(`products(${includeProducts.length}): ${formatAxiosError(prodErr)}`);
+                        }
+                    }
+                    if (groups.size > 1) {
+                        for (const [gk, groupSlice] of groups.entries()) {
+                            try {
+                                const gResp = await axios.post(endpoint, { ...baseMeta, products_families: groupSlice }, { headers });
+                                chunks++;
+                                succeededChunks++;
+                                lastData = gResp.data || {};
+                                if (typeof gResp.data?.created_compatibilities_count === 'number') {
+                                    totalCreated += gResp.data.created_compatibilities_count;
+                                }
+                            } catch (gErr: any) {
+                                warnings.push(`Modelo ${gk} (${groupSlice.length}): ${formatAxiosError(gErr)}`);
+                            }
+                        }
+                        return;
+                    }
+                }
+                warnings.push(`Bloque (${slice.length}): ${errDetail}`);
+            }
+        };
+
+        if (rawFamilies.length > 0) {
+            if (rawFamilies.length <= MAX_CHUNK && rawProducts.length <= MAX_CHUNK) {
+                await postFamilySlice(rawFamilies, rawProducts.length > 0 ? rawProducts : undefined);
+            } else {
+                for (let i = 0; i < rawFamilies.length; i += MAX_CHUNK) {
+                    const slice = rawFamilies.slice(i, i + MAX_CHUNK);
+                    const includeProds = i === 0 && rawProducts.length > 0 && rawProducts.length <= MAX_CHUNK ? rawProducts : undefined;
+                    await postFamilySlice(slice, includeProds);
+                }
             }
         }
 
@@ -1829,27 +1893,37 @@ export class MeliAdapter implements MarketplaceAdapter {
             for (let i = 0; i < rawProducts.length; i += MAX_CHUNK) {
                 const slice = rawProducts.slice(i, i + MAX_CHUNK);
                 const body: any = { ...baseMeta, products: slice };
-                const resp = await axios.post(endpoint, body, { headers });
-                chunks++;
-                lastData = resp.data || {};
-                if (typeof resp.data?.created_compatibilities_count === 'number') {
-                    totalCreated += resp.data.created_compatibilities_count;
+                try {
+                    const resp = await axios.post(endpoint, body, { headers });
+                    chunks++;
+                    succeededChunks++;
+                    lastData = resp.data || {};
+                    if (typeof resp.data?.created_compatibilities_count === 'number') {
+                        totalCreated += resp.data.created_compatibilities_count;
+                    }
+                } catch (err: any) {
+                    warnings.push(`products(${slice.length}): ${formatAxiosError(err)}`);
                 }
             }
+        }
+
+        if (succeededChunks === 0 && (rawFamilies.length > 0 || rawProducts.length > 0)) {
+            throw new Error(warnings[0] || 'Error enviando compatibilidades a MeLi');
         }
 
         return {
             ...lastData,
             created_compatibilities_count: totalCreated || lastData?.created_compatibilities_count || 0,
             chunks,
+            warnings,
         };
     }
 
     /**
      * resolveCompatibilityFamilies — Sanitiza aplicaciones vehiculares, consulta cache persistente
      * (`meli_vehiculo_puente`) y `top_values` de MeLi (1 llamada por attr/brand en memoria),
-     * y arma `products_families` SOLO con BRAND y CAR_AND_VAN_MODEL resueltos oficialmente
-     * (sin emitir textos crudos tóxicos que provoquen HTTP 400).
+     * y arma `products_families` SOLO con BRAND, CAR_AND_VAN_MODEL y YEAR validados
+     * (sin emitir textos crudos tóxicos ni años inválidos que provoquen HTTP 400).
      */
     async resolveCompatibilityFamilies(
         accountId: string,
@@ -1861,6 +1935,7 @@ export class MeliAdapter implements MarketplaceAdapter {
             total_raw: number;
             sanitized: number;
             discarded: number;
+            discarded_years: number;
             resolved_families: number;
             unresolved_models: string[];
             cache_hits: number;
@@ -1879,14 +1954,16 @@ export class MeliAdapter implements MarketplaceAdapter {
 
         let apiCalls = 0;
         let cacheHits = 0;
+        let discardedYears = 0;
 
         // Cache en memoria de la lista completa de top_values por (attrId, parentKey)
         const topValuesListCache = new Map<string, Array<{ id: string; name: string }>>();
         const brandResolvedCache = new Map<string, { id: string | null; name: string | null }>();
         const modelResolvedCache = new Map<string, { id: string | null; name: string | null }>();
+        const yearResolvedCache = new Map<string, { id: string | null; name: string | null }>();
         const pendingDbUpserts = new Map<string, {
             domain_id: string;
-            attr_id: 'BRAND' | 'CAR_AND_VAN_MODEL';
+            attr_id: 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR';
             parent_brand_id: string;
             parent_model_id: string;
             raw_key: string;
@@ -1896,9 +1973,10 @@ export class MeliAdapter implements MarketplaceAdapter {
         }>();
 
         const dbReadCache = async (
-            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR',
             parentBrandId: string,
             keys: string[],
+            parentModelId: string = '',
         ): Promise<Map<string, { id: string | null; name: string | null }>> => {
             const out = new Map<string, { id: string | null; name: string | null }>();
             if (keys.length === 0) return out;
@@ -1909,7 +1987,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                     .eq('domain_id', DOMAIN)
                     .eq('attr_id', attrId)
                     .eq('parent_brand_id', parentBrandId)
-                    .eq('parent_model_id', '')
+                    .eq('parent_model_id', parentModelId)
                     .in('raw_key', keys);
                 const nowMs = Date.now();
                 for (const row of data || []) {
@@ -1928,19 +2006,20 @@ export class MeliAdapter implements MarketplaceAdapter {
         };
 
         const queueDbUpsert = (
-            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR',
             parentBrandId: string,
             rawKey: string,
             meliValueId: string | null,
             meliValueName: string | null,
+            parentModelId: string = '',
         ) => {
             if (!rawKey) return;
-            const k = `${attrId}||${parentBrandId}||${rawKey}`;
+            const k = `${attrId}||${parentBrandId}||${parentModelId}||${rawKey}`;
             pendingDbUpserts.set(k, {
                 domain_id: DOMAIN,
                 attr_id: attrId,
                 parent_brand_id: parentBrandId,
-                parent_model_id: '',
+                parent_model_id: parentModelId,
                 raw_key: rawKey,
                 meli_value_id: meliValueId,
                 meli_value_name: meliValueName,
@@ -1949,7 +2028,7 @@ export class MeliAdapter implements MarketplaceAdapter {
         };
 
         const fetchTopValuesList = async (
-            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR',
             known: Array<{ id: string; value_id: string }>,
             parentKey: string,
         ): Promise<Array<{ id: string; name: string }>> => {
@@ -2104,16 +2183,77 @@ export class MeliAdapter implements MarketplaceAdapter {
             }
             const modelId = modelHit.id;
 
+            // Validar YEAR contra meli_vehiculo_puente + top_values('YEAR', [BRAND, MODEL])
+            const uncachedYears = app.years
+                .map((y) => String(y))
+                .filter((yk) => !yearResolvedCache.has(`${brandId}||${modelId}||${yk}`));
+
+            if (uncachedYears.length > 0) {
+                const yearDbHits = await dbReadCache('YEAR', brandId, uncachedYears, modelId);
+                const missingAfterDb: string[] = [];
+
+                for (const yk of uncachedYears) {
+                    const dbHit = yearDbHits.get(yk);
+                    if (dbHit) {
+                        yearResolvedCache.set(`${brandId}||${modelId}||${yk}`, dbHit);
+                        cacheHits++;
+                    } else {
+                        missingAfterDb.push(yk);
+                    }
+                }
+
+                if (missingAfterDb.length > 0) {
+                    const yearList = await fetchTopValuesList(
+                        'YEAR',
+                        [
+                            { id: 'BRAND', value_id: brandId },
+                            { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
+                        ],
+                        `${brandId}||${modelId}`,
+                    );
+
+                    if (yearList.length > 0) {
+                        for (const yk of missingAfterDb) {
+                            const hit = yearList.find((v) => v.name.trim() === yk);
+                            if (hit) {
+                                yearResolvedCache.set(`${brandId}||${modelId}||${yk}`, { id: hit.id, name: hit.name });
+                                queueDbUpsert('YEAR', brandId, yk, hit.id, hit.name, modelId);
+                            } else {
+                                yearResolvedCache.set(`${brandId}||${modelId}||${yk}`, { id: null, name: null });
+                                queueDbUpsert('YEAR', brandId, yk, null, null, modelId);
+                            }
+                        }
+                    } else {
+                        // Error transitorio o lista vacía en MeLi: passthrough en memoria sin cache negativo
+                        for (const yk of missingAfterDb) {
+                            yearResolvedCache.set(`${brandId}||${modelId}||${yk}`, { id: '__PASSTHROUGH__', name: yk });
+                        }
+                    }
+                }
+            }
+
             for (const y of app.years) {
-                const key = `${brandId}||${modelId}||${y}`;
+                const yKey = String(y);
+                const yHit = yearResolvedCache.get(`${brandId}||${modelId}||${yKey}`);
+                if (yHit && yHit.id === null) {
+                    discardedYears++;
+                    continue;
+                }
+
+                const key = `${brandId}||${modelId}||${yKey}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
+
+                const yearAttr = yHit?.id && yHit.id !== '__PASSTHROUGH__'
+                    ? { id: 'YEAR', value_id: yHit.id, value_name: yHit.name || yKey }
+                    : { id: 'YEAR', value_name: yKey };
+
                 families.push({
                     domain_id: DOMAIN,
                     attributes: [
                         { id: 'BRAND', value_id: brandId },
                         { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
-                        { id: 'YEAR', value_name: String(y) },
+                        yearAttr,
                     ],
                 });
                 if (families.length >= MAX_FAMILIES) break;
@@ -2142,6 +2282,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                       total_raw: aplicaciones.length,
                       sanitized: valid.length,
                       discarded: discarded.length,
+                      discarded_years: discardedYears,
                       resolved_families: families.length,
                       unresolved_models: Array.from(new Set(unresolvedModels)).slice(0, 25),
                       cache_hits: cacheHits,

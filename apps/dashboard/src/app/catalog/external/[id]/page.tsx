@@ -1008,7 +1008,7 @@ export default function PublicacionDetailPage({ params }: { params: Promise<{ id
 
                         <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap gap-2 mb-2">
-                                <StatusToggle id={id} current={pub.status_externo} disabled={pub.sync_disabled || false} />
+                                <StatusToggle key={pub.status_externo} id={id} current={pub.status_externo} disabled={pub.sync_disabled || false} />
                                 <DeleteListingButton
                                     id={id}
                                     externalItemId={pub.external_item_id}
