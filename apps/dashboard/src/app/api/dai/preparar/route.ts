@@ -76,16 +76,45 @@ export async function POST(req: NextRequest) {
         : (descripcionWeb || String(fila.descripcion ?? '').trim() || sku);
     const urlImagen = esDai ? (producto?.imagen || null) : imagenWeb;
 
-    // 4) Asegurar artículo (por EAN o por modelo+marca del proveedor)
+    // 4) Asegurar artículo (prioridad: alias existente → EAN determinista → modelo+marca case-insensitive)
     let articuloId: string | null = null;
-    const q = supabaseAdmin.from('articulos').select('articulo_id').limit(1);
-    if (ean) {
-        const { data: porEan } = await q.eq('codigo_universal', ean).maybeSingle();
+    const { data: aliasPrev } = await supabaseAdmin
+        .from('proveedor_articulos_alias')
+        .select('articulo_id')
+        .eq('proveedor', fila.proveedor)
+        .eq('modelo_excel', sku)
+        .not('articulo_id', 'is', null)
+        .order('locked', { ascending: false })
+        .order('ultima_vez_visto', { ascending: false, nullsFirst: false })
+        .limit(1)
+        .maybeSingle();
+    if (aliasPrev?.articulo_id) {
+        const { data: artAlias } = await supabaseAdmin
+            .from('articulos')
+            .select('articulo_id')
+            .eq('articulo_id', aliasPrev.articulo_id)
+            .maybeSingle();
+        if (artAlias?.articulo_id) articuloId = artAlias.articulo_id;
+    }
+    if (!articuloId && ean) {
+        const { data: porEan } = await supabaseAdmin
+            .from('articulos')
+            .select('articulo_id')
+            .eq('codigo_universal', ean)
+            .order('articulo_id', { ascending: true })
+            .limit(1)
+            .maybeSingle();
         if (porEan?.articulo_id) articuloId = porEan.articulo_id;
     }
     if (!articuloId) {
-        const { data: porModelo } = await supabaseAdmin.from('articulos')
-            .select('articulo_id').eq('modelo', sku).eq('marca', marca).limit(1).maybeSingle();
+        const { data: porModelo } = await supabaseAdmin
+            .from('articulos')
+            .select('articulo_id')
+            .ilike('modelo', sku)
+            .ilike('marca', marca)
+            .order('articulo_id', { ascending: true })
+            .limit(1)
+            .maybeSingle();
         if (porModelo?.articulo_id) articuloId = porModelo.articulo_id;
     }
     if (!articuloId) {

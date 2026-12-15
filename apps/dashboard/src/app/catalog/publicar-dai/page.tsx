@@ -29,7 +29,9 @@ interface LoteProgress {
 
 export default function PublicarDaiPage() {
     const [filas, setFilas] = useState<FilaDai[]>([]);
-    const [totalDisponible, setTotalDisponible] = useState<number>(0);
+    const [totalDisponible, setTotalDisponible] = useState<number | null>(null);
+    const [page, setPage] = useState(1);
+    const [hasMore, setHasMore] = useState(false);
     const [busqueda, setBusqueda] = useState('');
     const [soloSinFicha, setSoloSinFicha] = useState(false);
     const [minCosto, setMinCosto] = useState('');
@@ -59,7 +61,7 @@ export default function PublicarDaiPage() {
         const sp = new URLSearchParams(window.location.search);
         const p = sp.get('proveedor') || 'DAI Autopartes';
         setProveedor(p);
-        cargar('', p);
+        cargar('', p, undefined, 1);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
@@ -67,14 +69,21 @@ export default function PublicarDaiPage() {
         term: string,
         prov: string = proveedor,
         overrides?: { soloSinFicha?: boolean; minCosto?: string; conEan?: boolean; conSat?: boolean },
+        targetPage: number = 1,
     ) {
         setLoading(true); setError(null);
         const effSoloSin = overrides?.soloSinFicha ?? soloSinFicha;
         const effMinCosto = overrides?.minCosto ?? minCosto;
         const effConEan = overrides?.conEan ?? conEan;
         const effConSat = overrides?.conSat ?? conSat;
+        const cleanPage = Math.max(1, targetPage);
         try {
-            const qs = new URLSearchParams({ proveedor: prov, busqueda: term });
+            const qs = new URLSearchParams({
+                proveedor: prov,
+                busqueda: term,
+                page: String(cleanPage),
+                limit: '100',
+            });
             if (effSoloSin) qs.set('solo_sin_ficha', '1');
             if (effMinCosto.trim() !== '') qs.set('min_costo', effMinCosto.trim());
             if (effConEan) qs.set('con_ean', '1');
@@ -85,7 +94,9 @@ export default function PublicarDaiPage() {
             if (!d.ok) throw new Error(d.error);
             const list = (d.filas as FilaDai[]) || [];
             setFilas(list);
-            setTotalDisponible(typeof d.total === 'number' ? d.total : list.length);
+            setPage(cleanPage);
+            setHasMore(Boolean(d.has_more));
+            setTotalDisponible(typeof d.total === 'number' ? d.total : null);
             // Mantener solo selecciones presentes en la lista visible actual
             const visibles = new Set(list.map((f) => f.sku_proveedor));
             setSeleccionados((prev) => new Set(Array.from(prev).filter((s) => visibles.has(s))));
@@ -138,7 +149,7 @@ export default function PublicarDaiPage() {
                 });
                 const dp = await rp.json();
                 let merged = dp;
-                if (dp.ok && dp.articulo_id) {
+                if (dp.ok && dp.articulo_id && !dp.alias_error) {
                     setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x));
                     if (incluir360 && proveedor === 'DAI Autopartes' && dp.w360) {
                         try {
@@ -153,6 +164,10 @@ export default function PublicarDaiPage() {
                     }
                     okCount++;
                 } else {
+                    if (dp.ok && dp.articulo_id) {
+                        setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x));
+                        merged = { ...dp, ok: false, error: `Error al vincular alias: ${dp.alias_error}` };
+                    }
                     errCount++;
                 }
                 setResultado((prev) => ({ ...prev, [sku]: merged }));
@@ -310,12 +325,14 @@ export default function PublicarDaiPage() {
                                     onKeyDown={(e) => e.key === 'Enter' && cargar(busqueda)}
                                     className="w-20 px-2 py-1 border border-[var(--border)] rounded bg-[var(--surface)] font-mono"
                                 />
-                                <button type="button" onClick={() => { setMinCosto('35'); cargar(busqueda, proveedor, { minCosto: '35' }); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]">≥$35</button>
-                                <button type="button" onClick={() => { setMinCosto('180'); cargar(busqueda, proveedor, { minCosto: '180' }); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]" title="Evita bandas con cargo fijo MeLi < $299">≥$180</button>
-                                <button type="button" onClick={() => { setMinCosto(''); cargar(busqueda, proveedor, { minCosto: '' }); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]">Todos</button>
+                                <button type="button" onClick={() => { setMinCosto('35'); cargar(busqueda, proveedor, { minCosto: '35' }, 1); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]">≥$35</button>
+                                <button type="button" onClick={() => { setMinCosto('200'); cargar(busqueda, proveedor, { minCosto: '200' }, 1); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]" title="Garantiza precio de venta >= $299 (evita cargo fijo MeLi)">≥$200</button>
+                                <button type="button" onClick={() => { setMinCosto(''); cargar(busqueda, proveedor, { minCosto: '' }, 1); }} className="px-2 py-0.5 rounded border border-[var(--border)] hover:bg-[var(--bg)]">Todos</button>
                             </div>
                         </div>
-                        <span className="text-[var(--text-faint)]">Mostrando {filas.length} (total coincidente: {totalDisponible})</span>
+                        <span className="text-[var(--text-faint)]">
+                            Página {page} · Mostrando {filas.length}{totalDisponible !== null ? ` (total coincidente: ${totalDisponible})` : ''}
+                        </span>
                     </div>
 
                     {/* Barra de preparación en lote */}
@@ -447,7 +464,7 @@ export default function PublicarDaiPage() {
                                                             </button>
                                                         )}
                                                         {proveedor === 'DAI Autopartes' && (
-                                                            artId && !r?.w360 ? (
+                                                            artId && r !== undefined && !r.w360 ? (
                                                                 <span className="text-[10px] text-[var(--text-faint)] italic">Sin 360 en DAI</span>
                                                             ) : (
                                                                 <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => capturar360(f.sku_proveedor)} loading={preparando === f.sku_proveedor}>
@@ -472,6 +489,28 @@ export default function PublicarDaiPage() {
                                 )}
                             </tbody>
                         </table>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1 text-xs">
+                        <span className="text-[var(--text-faint)]">Página {page}</span>
+                        <div className="flex items-center gap-2">
+                            <Btn
+                                size="sm"
+                                variant="ghost"
+                                disabled={loading || lote.running || page <= 1}
+                                onClick={() => cargar(busqueda, proveedor, undefined, page - 1)}
+                            >
+                                ← Anterior
+                            </Btn>
+                            <Btn
+                                size="sm"
+                                variant="ghost"
+                                disabled={loading || lote.running || !hasMore}
+                                onClick={() => cargar(busqueda, proveedor, undefined, page + 1)}
+                            >
+                                Siguiente →
+                            </Btn>
+                        </div>
                     </div>
                 </Card>
             </Page>

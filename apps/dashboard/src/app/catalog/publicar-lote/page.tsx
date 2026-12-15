@@ -38,10 +38,14 @@ interface QueueCounts {
     failed: number;
 }
 
+const PAGE_SIZE = 50;
+
 export default function PublicarLotePage() {
     const [accounts, setAccounts] = useState<{ id: string; account_name: string }[]>([]);
     const [accountId, setAccountId] = useState<string>('');
     const [articulos, setArticulos] = useState<Articulo[]>([]);
+    const [page, setPage] = useState(1);
+    const [totalArticulos, setTotalArticulos] = useState(0);
     const [busqueda, setBusqueda] = useState('');
     const [soloSinPublicar, setSoloSinPublicar] = useState(false);
     const [loading, setLoading] = useState(false);
@@ -72,17 +76,17 @@ export default function PublicarLotePage() {
                     setAccountId(data[0].id);
                 }
             });
-        cargar(initialMarca);
+        cargar(initialMarca, 1);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     async function cargarCola(acct: string = accountId, list: Articulo[] = articulos) {
+        if (!acct) return;
         setLoadingQueue(true);
         try {
-            const qs = new URLSearchParams();
-            if (acct) qs.set('account_id', acct);
-            if (acct && list.length > 0) {
-                qs.set('articulo_ids', list.map((a) => a.articulo_id).slice(0, 200).join(','));
+            const qs = new URLSearchParams({ account_id: acct });
+            if (list.length > 0) {
+                qs.set('articulo_ids', list.map((a) => a.articulo_id).slice(0, PAGE_SIZE).join(','));
             }
             const res = await fetch(`/api/publish/batch?${qs.toString()}`);
             const d = await res.json();
@@ -99,29 +103,38 @@ export default function PublicarLotePage() {
     }
 
     useEffect(() => {
-        if (accountId || articulos.length > 0) {
-            cargarCola(accountId, articulos);
-        }
+        if (!accountId) return;
+        cargarCola(accountId, articulos);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [accountId, articulos]);
 
-    async function cargar(term: string) {
+    async function cargar(term: string, targetPage: number = 1) {
         setLoading(true);
         setError(null);
+        const cleanPage = Math.max(1, targetPage);
+        const from = (cleanPage - 1) * PAGE_SIZE;
+        const to = from + PAGE_SIZE - 1;
         let q = supabase
             .from('articulos')
-            .select('articulo_id, nombre, marca, modelo, codigo_universal, codigo_sat, url_imagen, imagenes, atributos_especificos')
+            .select('articulo_id, nombre, marca, modelo, codigo_universal, codigo_sat, url_imagen, imagenes, atributos_especificos', { count: 'exact' })
             .order('nombre', { ascending: true })
-            .limit(200);
+            .range(from, to);
         if (term.trim()) {
             const t = term.trim();
             q = q.or(`nombre.ilike.%${t}%,marca.ilike.%${t}%,modelo.ilike.%${t}%,codigo_universal.ilike.%${t}%`);
         }
-        const { data, error: err } = await q;
-        if (err) setError(err.message);
-        else setArticulos((data as Articulo[]) || []);
+        const { data, count, error: err } = await q;
+        if (err) {
+            setError(err.message);
+        } else {
+            setArticulos((data as Articulo[]) || []);
+            setPage(cleanPage);
+            setTotalArticulos(typeof count === 'number' ? count : ((data as Articulo[]) || []).length);
+        }
         setLoading(false);
     }
+
+    const hasMore = page * PAGE_SIZE < totalArticulos;
 
     const visibles = useMemo(() => {
         if (!soloSinPublicar) return articulos;
@@ -225,11 +238,11 @@ export default function PublicarLotePage() {
                                 placeholder="Buscar por nombre, marca, modelo o GTIN…"
                                 value={busqueda}
                                 onChange={(e) => setBusqueda(e.target.value)}
-                                onKeyDown={(e) => e.key === 'Enter' && cargar(busqueda)}
+                                onKeyDown={(e) => e.key === 'Enter' && cargar(busqueda, 1)}
                                 className="w-full pl-9 pr-3 py-2.5 text-sm border border-[var(--border)] rounded-lg bg-[var(--surface)] focus:ring-2 focus:ring-[var(--accent)]"
                             />
                         </div>
-                        <Btn variant="ghost" onClick={() => cargar(busqueda)} disabled={loading}>Buscar</Btn>
+                        <Btn variant="ghost" onClick={() => cargar(busqueda, 1)} disabled={loading}>Buscar</Btn>
                         <Btn onClick={publicarLote} disabled={enviando || seleccionados().length === 0} loading={enviando}>
                             Publicar lote ({seleccionados().length})
                         </Btn>
@@ -245,7 +258,9 @@ export default function PublicarLotePage() {
                             />
                             <span>Solo sin publicar en esta cuenta</span>
                         </label>
-                        <span className="text-[var(--text-faint)]">Mostrando {visibles.length} artículo(s)</span>
+                        <span className="text-[var(--text-faint)]">
+                            Página {page} · Mostrando {visibles.length} de {articulos.length} en página (total catálogo: {totalArticulos})
+                        </span>
                     </div>
 
                     {error && <p className="text-sm text-[var(--err)]">{error}</p>}
@@ -283,7 +298,13 @@ export default function PublicarLotePage() {
                                 {loading ? (
                                     <tr><td colSpan={6} className="px-4 py-8 text-center text-[var(--text-faint)]">Cargando…</td></tr>
                                 ) : visibles.length === 0 ? (
-                                    <tr><td colSpan={6} className="px-4 py-8 text-center text-[var(--text-faint)]">Sin resultados.</td></tr>
+                                    <tr>
+                                        <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-faint)]">
+                                            {soloSinPublicar && articulos.length > 0 && hasMore
+                                                ? 'Todos los artículos de esta página ya están publicados — avanza a la siguiente página.'
+                                                : 'Sin resultados.'}
+                                        </td>
+                                    </tr>
                                 ) : (
                                     visibles.map((a) => {
                                         const selected = seleccion[a.articulo_id] !== undefined;
@@ -355,6 +376,28 @@ export default function PublicarLotePage() {
                                 )}
                             </tbody>
                         </table>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1 text-xs">
+                        <span className="text-[var(--text-faint)]">Página {page}</span>
+                        <div className="flex items-center gap-2">
+                            <Btn
+                                size="sm"
+                                variant="ghost"
+                                disabled={loading || page <= 1}
+                                onClick={() => cargar(busqueda, page - 1)}
+                            >
+                                ← Anterior
+                            </Btn>
+                            <Btn
+                                size="sm"
+                                variant="ghost"
+                                disabled={loading || !hasMore}
+                                onClick={() => cargar(busqueda, page + 1)}
+                            >
+                                Siguiente →
+                            </Btn>
+                        </div>
                     </div>
                 </Card>
 

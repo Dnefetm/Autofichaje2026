@@ -1959,7 +1959,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                 apiCalls++;
                 const resp = await axios.post(
                     `https://api.mercadolibre.com/catalog_domains/${DOMAIN}/attributes/${attrId}/top_values`,
-                    known.length ? { known_attributes: known } : undefined,
+                    known.length ? { known_attributes: known } : {},
                     { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }, timeout: 8000 },
                 );
                 const list = (Array.isArray(resp.data) ? resp.data : [])
