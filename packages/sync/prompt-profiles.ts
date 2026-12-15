@@ -30,6 +30,7 @@ export interface PromptProfile {
 export interface PromptContext {
     marketplace_id?: string | null;
     categoria?: string | null;
+    category_path_ids?: string[] | null;
 }
 
 export const DEFAULT_TITLE_PROFILE: PromptProfile = {
@@ -113,15 +114,23 @@ function toProfile(row: any, fallback: PromptProfile): PromptProfile {
     };
 }
 
-/** Puntaje de especificidad de un override frente al contexto (3 exacto, 2 categoría, 1 cuenta, 0 ninguno). */
-function overrideScore(o: any, ctx: PromptContext): number {
-    const m = ctx.marketplace_id ?? null;
-    const c = ctx.categoria ?? null;
-    const om = o.marketplace_id ?? null;
-    const oc = o.categoria ?? null;
-    if (m && om === m && c && oc === c) return 3;
-    if (c && oc === c && !om) return 2;
-    if (m && om === m && !oc) return 1;
+/** Puntaje de especificidad de un override frente al contexto (hoja+cuenta 6 > hoja 5 > ancestro+cuenta 4 > ancestro 3 > cuenta 2 > ninguno 0). */
+export function overrideScore(o: any, ctx: PromptContext): number {
+    const m = ctx.marketplace_id ? String(ctx.marketplace_id).trim() : null;
+    const c = ctx.categoria ? String(ctx.categoria).trim().toUpperCase() : null;
+    const om = o.marketplace_id ? String(o.marketplace_id).trim() : null;
+    const oc = o.categoria ? String(o.categoria).trim().toUpperCase() : null;
+    const ancestorIds = new Set(
+        (ctx.category_path_ids || [])
+            .map((id) => String(id || '').trim().toUpperCase())
+            .filter((id) => Boolean(id) && id !== c),
+    );
+
+    if (m && om === m && c && oc === c) return 6;
+    if (!om && c && oc === c) return 5;
+    if (m && om === m && oc && ancestorIds.has(oc)) return 4;
+    if (!om && oc && ancestorIds.has(oc)) return 3;
+    if (m && om === m && !oc) return 2;
     return 0;
 }
 
@@ -151,12 +160,13 @@ async function loadDefaultProfile(scope: 'title' | 'description', fallback: Prom
 export async function resolvePromptProfile(scope: 'title' | 'description', context?: PromptContext): Promise<PromptProfile> {
     const fallback = scope === 'title' ? DEFAULT_TITLE_PROFILE : DEFAULT_DESCRIPTION_PROFILE;
     try {
-        if (context && (context.marketplace_id || context.categoria)) {
+        const hasPath = Array.isArray(context?.category_path_ids) && context!.category_path_ids!.length > 0;
+        if (context && (context.marketplace_id || context.categoria || hasPath)) {
             const { data: ovs } = await supabase
                 .from('prompt_profile_overrides')
                 .select('marketplace_id, categoria, prompt_profiles(name, system_prompt, temperature, max_chars, instructions, tone, length_pref, include_measures, include_brand, include_model, include_material, language, is_active)')
                 .eq('scope', scope)
-                .limit(50);
+                .limit(200);
 
             let best: any = null;
             let bestScore = 0;

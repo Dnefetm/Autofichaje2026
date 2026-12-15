@@ -829,6 +829,7 @@ export async function POST(req: NextRequest) {
 
         // Enriquecer con ruta completa + domain_id + detección automotriz
         let category_path = category_info?.category_name || '';
+        let category_path_ids: string[] = [];
         let catDomainId: string | null = category_info?.domain_id || null;
         let isAutomotiveCategory = false;
         try {
@@ -838,6 +839,7 @@ export async function POST(req: NextRequest) {
                 const pathArr: any[] = catData.path_from_root || [];
                 const fromRoot: string = pathArr.map((p: any) => p.name).join(' / ');
                 if (fromRoot) category_path = fromRoot;
+                category_path_ids = pathArr.map((p: any) => String(p?.id || '').trim()).filter(Boolean);
                 if (catData.settings?.catalog_domain || catData.domain_id) {
                     catDomainId = catData.settings?.catalog_domain || catData.domain_id;
                 }
@@ -902,6 +904,7 @@ export async function POST(req: NextRequest) {
                         const pathArr: any[] = cData.path_from_root || [];
                         const fromRoot = pathArr.map((p: any) => p.name).join(' / ');
                         if (fromRoot) category_path = fromRoot;
+                        category_path_ids = pathArr.map((p: any) => String(p?.id || '').trim()).filter(Boolean);
                         isAutomotiveCategory = pathArr.some((p: any) => p.id === 'MLM1747')
                             || /^(MLM-)?(VEHICLE|CAR|AUTO|MOTORCYCLE)/i.test(String(catDomainId || ''));
                         trace.paso_5_categoria = {
@@ -1500,7 +1503,7 @@ export async function POST(req: NextRequest) {
             max_family_name_chars:  60,
             legacy:                 isLegacy,
             rephrase_description:   true, // genera la descripción con IA también en publicaciones nuevas
-        }, { marketplace_id, categoria: category_id });
+        }, { marketplace_id, categoria: category_id, category_path_ids });
         // Respetar el máximo de 60 caracteres del perfil "Título ML 60"
         if (aiResult.family_name) {
             aiResult.family_name = truncarTitulo(limpiarTitulo(aiResult.family_name), 60);

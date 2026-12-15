@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from 'react';
-import { ArrowLeft, Save, Plus, RefreshCw, CheckCircle2, AlertCircle, Eye, EyeOff } from 'lucide-react';
+import { ArrowLeft, Save, Plus, RefreshCw, AlertCircle, Eye, EyeOff, X } from 'lucide-react';
 import Link from 'next/link';
 
 interface Profile {
@@ -22,6 +22,18 @@ interface Profile {
     is_active: boolean;
     is_default: boolean;
 }
+
+interface ProfileOverride {
+    id: string;
+    scope: 'title' | 'description';
+    profile_id: string;
+    marketplace_id: string | null;
+    categoria: string | null;
+}
+
+const PRESET_CATEGORIES: Array<{ id: string; label: string }> = [
+    { id: 'MLM1747', label: 'MLM1747 — Autopartes / Refacciones (todas las subcategorías)' },
+];
 
 const SCOPE_LABEL: Record<string, string> = { title: 'Título', description: 'Descripción' };
 const TONES = ['formal', 'cercano', 'técnico'];
@@ -52,6 +64,7 @@ function buildPreviewPrompt(scope: 'title' | 'description', f: {
 
 export default function PromptProfilesPage() {
     const [profiles, setProfiles] = useState<Profile[]>([]);
+    const [overrides, setOverrides] = useState<ProfileOverride[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
@@ -72,6 +85,8 @@ export default function PromptProfilesPage() {
     const [expertMode, setExpertMode] = useState(false);
     const [formExpertPrompt, setFormExpertPrompt] = useState('');
     const [formIsDefault, setFormIsDefault] = useState(false);
+    const [formCatPreset, setFormCatPreset] = useState<string>('');
+    const [formCatCustom, setFormCatCustom] = useState<string>('');
 
     async function load() {
         setLoading(true);
@@ -79,8 +94,12 @@ export default function PromptProfilesPage() {
         try {
             const res = await fetch('/api/prompt-profiles');
             const data = await res.json();
-            if (data.ok) setProfiles(data.profiles || []);
-            else setError(data.error || 'Error al cargar');
+            if (data.ok) {
+                setProfiles(data.profiles || []);
+                setOverrides(data.overrides || []);
+            } else {
+                setError(data.error || 'Error al cargar');
+            }
         } catch (e: any) {
             setError(e.message);
         } finally {
@@ -106,6 +125,8 @@ export default function PromptProfilesPage() {
         setExpertMode(false);
         setFormExpertPrompt('');
         setFormIsDefault(false);
+        setFormCatPreset('');
+        setFormCatCustom('');
     }
 
     function startEdit(p: Profile) {
@@ -127,6 +148,36 @@ export default function PromptProfilesPage() {
         setExpertMode(hasExpertPrompt);
         setFormExpertPrompt(hasExpertPrompt ? p.system_prompt : '');
         setFormIsDefault(p.is_default === true);
+
+        const existingOv = overrides.find((o) => o.profile_id === p.id && o.categoria);
+        const cat = existingOv?.categoria || '';
+        if (!cat) {
+            setFormCatPreset('');
+            setFormCatCustom('');
+        } else if (PRESET_CATEGORIES.some((c) => c.id === cat)) {
+            setFormCatPreset(cat);
+            setFormCatCustom('');
+        } else {
+            setFormCatPreset('__CUSTOM__');
+            setFormCatCustom(cat);
+        }
+    }
+
+    async function removeOverride(overrideId: string) {
+        setError(null);
+        try {
+            const res = await fetch(`/api/prompt-profiles?override_id=${encodeURIComponent(overrideId)}`, {
+                method: 'DELETE',
+            });
+            const data = await res.json();
+            if (!data.ok) {
+                setError(data.error || 'No se pudo quitar la asignación');
+                return;
+            }
+            await load();
+        } catch (e: any) {
+            setError(e.message);
+        }
     }
 
     async function save() {
@@ -134,6 +185,9 @@ export default function PromptProfilesPage() {
             setError('Nombre e instrucción (o prompt experto) son obligatorios');
             return;
         }
+        const effectiveCategoria = formCatPreset === '__CUSTOM__'
+            ? formCatCustom.trim().toUpperCase()
+            : formCatPreset.trim().toUpperCase();
         setSaving(true);
         setError(null);
         try {
@@ -150,6 +204,8 @@ export default function PromptProfilesPage() {
                 include_material: formIncludeMaterial,
                 language: formLanguage || 'es-MX',
                 is_default: formIsDefault,
+                categoria: effectiveCategoria || null,
+                ...(editingId && !effectiveCategoria ? { clear_overrides: true } : {}),
             };
             if (expertMode && formExpertPrompt.trim()) {
                 body.system_prompt = formExpertPrompt.trim();
@@ -165,7 +221,7 @@ export default function PromptProfilesPage() {
             });
             const data = await res.json();
             if (data.ok) {
-                setEditingId(null);
+                setEditingId('__cancel__');
                 await load();
             } else {
                 setError(data.error || 'Error al guardar');
@@ -224,20 +280,39 @@ export default function PromptProfilesPage() {
 
                         <div className="divide-y divide-[var(--border)]">
                             {byScope(scope).length === 0 && <div className="p-6 text-center text-[var(--text-faint)] text-sm">Sin perfiles.</div>}
-                            {byScope(scope).map(p => (
-                                <div key={p.id} className="px-5 py-3">
-                                    <div className="flex items-center justify-between gap-2">
-                                        <div className="flex items-center gap-2 min-w-0">
-                                            <span className="text-sm font-semibold text-[var(--text)] truncate">{p.name}</span>
-                                            {p.is_default && <span className="text-[9px] uppercase font-bold text-[var(--ok)] bg-[var(--ok)]/10 border border-[var(--ok)]/30 px-1.5 py-0.5 rounded-full">Default</span>}
-                                            {!p.is_active && <span className="text-[9px] uppercase font-bold text-[var(--text-faint)] bg-[var(--surface-2)] px-1.5 py-0.5 rounded-full">Inactivo</span>}
+                            {byScope(scope).map(p => {
+                                const profOvs = overrides.filter((o) => o.profile_id === p.id);
+                                return (
+                                    <div key={p.id} className="px-5 py-3">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                                <span className="text-sm font-semibold text-[var(--text)] truncate">{p.name}</span>
+                                                {p.is_default && <span className="text-[9px] uppercase font-bold text-[var(--ok)] bg-[var(--ok)]/10 border border-[var(--ok)]/30 px-1.5 py-0.5 rounded-full">Default</span>}
+                                                {!p.is_active && <span className="text-[9px] uppercase font-bold text-[var(--text-faint)] bg-[var(--surface-2)] px-1.5 py-0.5 rounded-full">Inactivo</span>}
+                                                {profOvs.map((ov) => (
+                                                    <span
+                                                        key={ov.id}
+                                                        className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--accent)] bg-[var(--accent)]/10 border border-[var(--accent)]/30 px-1.5 py-0.5 rounded-full"
+                                                    >
+                                                        {ov.categoria === 'MLM1747' ? 'MLM1747 · Autopartes' : (ov.categoria || 'Cuenta específica')}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => removeOverride(ov.id)}
+                                                            className="hover:text-[var(--err)]"
+                                                            title="Quitar asignación de categoría"
+                                                        >
+                                                            <X className="w-2.5 h-2.5" />
+                                                        </button>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                            <button onClick={() => startEdit(p)} className="text-xs font-bold text-[var(--accent)] hover:underline shrink-0">Editar</button>
                                         </div>
-                                        <button onClick={() => startEdit(p)} className="text-xs font-bold text-[var(--accent)] hover:underline shrink-0">Editar</button>
+                                        {p.instructions && <p className="mt-2 text-xs text-[var(--text-muted)] italic">"{p.instructions.slice(0, 180)}{p.instructions.length > 180 ? '…' : ''}"</p>}
+                                        <p className="mt-1 text-[10px] text-[var(--text-faint)]">temp {p.temperature} · máx {p.max_chars} chars · {p.tone || 'sin tono'} · medidas {p.include_measures === false ? 'NO' : 'sí'} · {p.language}</p>
                                     </div>
-                                    {p.instructions && <p className="mt-2 text-xs text-[var(--text-muted)] italic">"{p.instructions.slice(0, 180)}{p.instructions.length > 180 ? '…' : ''}"</p>}
-                                    <p className="mt-1 text-[10px] text-[var(--text-faint)]">temp {p.temperature} · máx {p.max_chars} chars · {p.tone || 'sin tono'} · {p.language}</p>
-                                </div>
-                            ))}
+                                );
+                            })}
                         </div>
 
                         {editingId !== '__cancel__' && formScope === scope && (
@@ -276,9 +351,34 @@ export default function PromptProfilesPage() {
                                         </label>
                                     ))}
                                 </div>
+                                <div className="space-y-1.5">
+                                    <label className="text-[10px] font-bold text-[var(--text-faint)] uppercase block">
+                                        Aplica a categoría / giro (opcional — tiene prioridad sobre Default)
+                                    </label>
+                                    <select
+                                        value={formCatPreset}
+                                        onChange={e => setFormCatPreset(e.target.value)}
+                                        className="w-full px-2 py-1.5 text-sm border border-[var(--border)] rounded-lg bg-[var(--surface)]"
+                                    >
+                                        <option value="">Ninguna (solo aplica si está marcado como Default global)</option>
+                                        {PRESET_CATEGORIES.map((c) => (
+                                            <option key={c.id} value={c.id}>{c.label}</option>
+                                        ))}
+                                        <option value="__CUSTOM__">Otra categoría MLM específica…</option>
+                                    </select>
+                                    {formCatPreset === '__CUSTOM__' && (
+                                        <input
+                                            value={formCatCustom}
+                                            onChange={e => setFormCatCustom(e.target.value)}
+                                            placeholder="Ej. MLM429553 o MLM1747"
+                                            className="w-full px-3 py-1.5 text-sm border border-[var(--border)] rounded-lg bg-[var(--surface)] font-mono"
+                                        />
+                                    )}
+                                </div>
+
                                 <label className="flex items-center gap-2 cursor-pointer text-sm">
                                     <input type="checkbox" checked={formIsDefault} onChange={e => setFormIsDefault(e.target.checked)} className="w-4 h-4 rounded text-[var(--accent)]" />
-                                    <span className="text-[var(--text)] font-semibold">Marcar como perfil por defecto (default)</span>
+                                    <span className="text-[var(--text)] font-semibold">Marcar como perfil por defecto global (para todo lo demás)</span>
                                 </label>
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                     <div>

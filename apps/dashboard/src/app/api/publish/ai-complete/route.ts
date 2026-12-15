@@ -87,9 +87,23 @@ export async function POST(req: NextRequest) {
         codigo_universal: ficha?.codigo_universal || manual_product?.codigo_universal || srcAttr('GTIN') || srcAttr('EAN') || articulo?.codigo_universal || '',
     };
 
+    let category_path_ids: string[] = [];
+    const targetCatForPath = (category_id || (typeof merged.categoria === 'string' && /^MLM\d+$/i.test(merged.categoria) ? merged.categoria : '')).trim();
+    if (targetCatForPath) {
+        try {
+            const catR = await fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(targetCatForPath)}`);
+            if (catR.ok) {
+                const catData = await catR.json();
+                const pathArr: any[] = catData?.path_from_root || [];
+                category_path_ids = pathArr.map((p: any) => String(p?.id || '').trim()).filter(Boolean);
+            }
+        } catch { /* best-effort */ }
+    }
+
     const result = await generateListingContent(merged, {
         marketplace_id,
         categoria: category_id || merged.categoria,
+        category_path_ids,
     });
 
     // Rellenar características secundarias SOLO con datos reales (determinístico, sin alucinar).

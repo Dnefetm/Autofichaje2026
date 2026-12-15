@@ -10,12 +10,8 @@ export const dynamic = 'force-dynamic';
  *   -> { scope, name, system_prompt?, instructions?, tone?, length_pref?,
  *        include_measures?, include_brand?, include_model?, include_material?,
  *        language?, temperature?, max_chars?, is_default?, is_active?,
- *        marketplace_id?, categoria? }
- *
- * Si viene `system_prompt` se usa tal cual (modo experto). Si NO viene pero sí
- * `instructions`, se compila el prompt desde la capa simple.
- * Si viene `marketplace_id` o `categoria`, se crea/actualiza un override de herencia
- * apuntando al perfil (además de guardar el perfil).
+ *        marketplace_id?, categoria?, clear_overrides? }
+ * DELETE /api/prompt-profiles?override_id=<uuid>
  */
 export async function GET(req: NextRequest) {
     const scope = req.nextUrl.searchParams.get('scope');
@@ -24,10 +20,31 @@ export async function GET(req: NextRequest) {
         if (scope) q = q.eq('scope', scope);
         const { data, error } = await q.order('scope', { ascending: true }).order('is_default', { ascending: false }).order('name', { ascending: true });
         if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-        return NextResponse.json({ ok: true, profiles: data || [] });
+
+        let ovQ = supabaseAdmin
+            .from('prompt_profile_overrides')
+            .select('id, scope, profile_id, marketplace_id, categoria, updated_at')
+            .order('updated_at', { ascending: false });
+        if (scope) ovQ = ovQ.eq('scope', scope);
+        const { data: overrides } = await ovQ;
+
+        return NextResponse.json({ ok: true, profiles: data || [], overrides: overrides || [] });
     } catch (e: any) {
         return NextResponse.json({ ok: false, error: e.message }, { status: 500 });
     }
+}
+
+export async function DELETE(req: NextRequest) {
+    const overrideId = (req.nextUrl.searchParams.get('override_id') || '').trim();
+    if (!overrideId) {
+        return NextResponse.json({ ok: false, error: 'Se requiere override_id' }, { status: 400 });
+    }
+    const { error } = await supabaseAdmin
+        .from('prompt_profile_overrides')
+        .delete()
+        .eq('id', overrideId);
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true });
 }
 
 export async function POST(req: NextRequest) {
@@ -91,18 +108,49 @@ export async function POST(req: NextRequest) {
                 .neq('name', data.name);
         }
 
-        // Override de herencia (cuenta/categoría) si se indicó.
-        if (data && (body.marketplace_id || body.categoria)) {
-            const { error: ovErr } = await supabaseAdmin
+        // Override de herencia (cuenta/categoría): lookup + update/insert (evita 42P10 sobre índice de expresión COALESCE).
+        if (data && body.clear_overrides === true) {
+            await supabaseAdmin
                 .from('prompt_profile_overrides')
-                .upsert({
-                    scope: data.scope,
-                    profile_id: data.id,
-                    marketplace_id: body.marketplace_id ?? null,
-                    categoria: body.categoria ?? null,
-                    updated_at: new Date().toISOString(),
-                }, { onConflict: 'scope,marketplace_id,categoria' });
-            if (ovErr) return NextResponse.json({ ok: false, error: ovErr.message }, { status: 500 });
+                .delete()
+                .eq('profile_id', data.id);
+        }
+
+        const catNorm = body.categoria ? String(body.categoria).trim().toUpperCase() : null;
+        const mktNorm = body.marketplace_id ? String(body.marketplace_id).trim() : null;
+        if (data && (mktNorm || catNorm)) {
+            let findQ = supabaseAdmin
+                .from('prompt_profile_overrides')
+                .select('id')
+                .eq('scope', data.scope)
+                .limit(1);
+            findQ = mktNorm ? findQ.eq('marketplace_id', mktNorm) : findQ.is('marketplace_id', null);
+            findQ = catNorm ? findQ.eq('categoria', catNorm) : findQ.is('categoria', null);
+
+            const { data: existingOv, error: findErr } = await findQ.maybeSingle();
+            if (findErr) return NextResponse.json({ ok: false, error: findErr.message }, { status: 500 });
+
+            if (existingOv?.id) {
+                const { error: updErr } = await supabaseAdmin
+                    .from('prompt_profile_overrides')
+                    .update({
+                        profile_id: data.id,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', existingOv.id);
+                if (updErr) return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
+            } else {
+                const { error: insErr } = await supabaseAdmin
+                    .from('prompt_profile_overrides')
+                    .insert({
+                        scope: data.scope,
+                        profile_id: data.id,
+                        marketplace_id: mktNorm,
+                        categoria: catNorm,
+                        updated_at: new Date().toISOString(),
+                    });
+                if (insErr) return NextResponse.json({ ok: false, error: insErr.message }, { status: 500 });
+            }
         }
 
         return NextResponse.json({ ok: true, profile: data });

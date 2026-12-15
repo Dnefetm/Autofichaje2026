@@ -317,13 +317,14 @@ function buildPrompt(
     const minTarget = Math.max(45, maxChars - 6);
     const includeBrand = titleProfile.include_brand !== false;
     const includeModel = titleProfile.include_model === true;
+    const includeMeasures = titleProfile.include_measures !== false;
     const fieldName = input.legacy === true ? 'title' : 'family_name';
 
     const tituloRule = `1. Generar 3 opciones distintas de "${fieldName}" en "title_candidates" (entre ${minTarget} y ${maxChars} caracteres INCLUYENDO ESPACIOS, sin desperdiciar espacio y sin pasar de ${maxChars}):
    - Estructura: nombre del producto + característica relevante 1 + característica relevante 2 + característica relevante 3${includeBrand ? ' + marca (una sola vez al final, sin repetirla si ya venía en el nombre)' : ''}.
    - Usa palabras completas, sin cortar palabras al final.
    - Escribe el símbolo de pulgadas con '' (dos apóstrofos) en lugar de " (ej: 28-36'' en vez de 28-36").
-   - ${includeModel ? 'Incluye modelo solo si aporta valor de búsqueda.' : 'NUNCA uses el modelo, SKU ni códigos internos.'}`;
+   - ${includeModel ? 'Incluye modelo solo si aporta valor de búsqueda.' : 'NUNCA uses el modelo, SKU ni códigos internos.'}${includeMeasures ? '' : '\n   - NUNCA incluyas medidas (cm, mm, pulgadas) ni peso (kg, g) en el título.'}`;
 
     const styleBlock = titleStyle
         ? `\n   Directrices del perfil "${titleProfile.name}" (OBLIGATORIAS):\n${titleStyle.split('\n').map(l => '   ' + l).join('\n')}`
@@ -372,12 +373,14 @@ Responde SOLO con JSON sin markdown:
         .slice(0, 25)
         .map(a => `${a.name || a.id}: ${a.value_name}`)
         .join('; ');
-    const dimsParts = [
-        input.largo_cm != null ? `${input.largo_cm}cm largo` : null,
-        input.ancho_cm != null ? `${input.ancho_cm}cm ancho` : null,
-        input.alto_cm != null ? `${input.alto_cm}cm alto` : null,
-        input.peso_kg != null ? `${input.peso_kg}kg` : null,
-    ].filter(Boolean);
+    const dimsParts = includeMeasures
+        ? [
+              input.largo_cm != null ? `${input.largo_cm}cm largo` : null,
+              input.ancho_cm != null ? `${input.ancho_cm}cm ancho` : null,
+              input.alto_cm != null ? `${input.alto_cm}cm alto` : null,
+              input.peso_kg != null ? `${input.peso_kg}kg` : null,
+          ].filter(Boolean)
+        : [];
 
     const user = `Producto:
   Nombre: ${input.nombre}
@@ -386,8 +389,7 @@ Responde SOLO con JSON sin markdown:
   Variante: ${input.variante || '—'}
   Categoría: ${input.categoria || '—'}
   Unidades por pack: ${input.unidades_pack && input.unidades_pack > 1 ? input.unidades_pack : 1}
-  Materiales: ${input.materiales || '—'}
-  Medidas/Peso: ${dimsParts.length ? dimsParts.join(' x ') : '—'}
+  Materiales: ${input.materiales || '—'}${dimsParts.length ? `\n  Medidas/Peso: ${dimsParts.join(' x ')}` : ''}
   País de origen: ${input.pais_origen || '—'}
   Bullets técnicos: ${input.bullet_points?.length ? input.bullet_points.join(' | ').slice(0, 800) : '—'}
   Atributos resueltos: ${resolvedAttrsText || '—'}
@@ -491,18 +493,31 @@ export async function resolvePublicationAI(input: MeliAIHelperInput, context?: P
         const attributes: Array<{ id: string; value_id?: string; value_name?: string }> =
             Array.isArray(raw.attributes) ? raw.attributes.filter((a: any) => a?.id) : [];
 
-        // Llamada 2: descripción (separada, con el prompt directo, no anidado).
+        // Llamada 2: descripción (separada, respetando include_measures y tono del descProfile).
         let description: string | undefined;
         if (input.rephrase_description) {
             try {
-                const descSystem = `${ANTI_HALLUCINATION_BLOCK}\n\n${descStyle}\n\nTONO (obligatorio): escribe como una persona real, no como robot ni catálogo. Evita frases hechas de marketing como "diseñada para ofrecerte comodidad y rendimiento", "perfecta para quienes buscan", "te garantizan un rendimiento superior y duradero". Usa frases cortas, concretas y variadas.\n\nFORMATO DE SALIDA OBLIGATORIO: responde SOLO JSON con estos dos campos:\n{ "narrative": "los párrafos narrativos completos", "bullet_points": ["bullet 1", "bullet 2", "..."] }\nReglas de bullet_points (obligatorias):\n- Cada bullet es un BENEFICIO en lenguaje natural, por ejemplo "Alcanza ramas altas sin esfuerzo gracias a su longitud ajustable". NUNCA uses el formato "Campo: valor" (no escribas "Materiales: acero" ni "Identificación: ...").\n- Deriva los beneficios de los datos técnicos y de los tipos de uso del producto.\n- OMITE cualquier categoría o dato que no exista: nunca escribas "null", "vacío", "sin dato" ni inventes.\n- Entre 3 y 8 bullets.`;
+                const { user: descUser } = buildPrompt(
+                    { ...input, rephrase_description: false },
+                    descProfile,
+                    '',
+                    '',
+                );
+                const includeDescMeasures = descProfile.include_measures !== false;
+                const isTechnicalProfile = descProfile.tone === 'técnico';
+                const measuresRule = includeDescMeasures
+                    ? ''
+                    : '\n- NUNCA menciones medidas ni peso de empaque (cm, mm, kg, g) en la descripción.';
+                const descSystem = isTechnicalProfile
+                    ? `${ANTI_HALLUCINATION_BLOCK}\n\n${descStyle}\n\nREGLAS DE SALIDA:\n- Redacta en tono técnico, directo y factual usando ÚNICAMENTE los datos reales de entrada (NO inventes historias de uso ni herramientas).${measuresRule}\n- OMITE cualquier dato que no exista (nunca escribas "null", "vacío" ni "sin dato").\n- Responde SOLO JSON con:\n{ "description": "texto plano técnico completo con saltos de línea y viñetas •" }`
+                    : `${ANTI_HALLUCINATION_BLOCK}\n\n${descStyle}\n\nTONO (obligatorio): escribe como una persona real, no como robot ni catálogo. Evita frases hechas de marketing como "diseñada para ofrecerte comodidad y rendimiento", "perfecta para quienes buscan", "te garantizan un rendimiento superior y duradero". Usa frases cortas, concretas y variadas.${measuresRule}\n\nFORMATO DE SALIDA OBLIGATORIO: responde SOLO JSON con estos dos campos:\n{ "narrative": "los párrafos narrativos completos", "bullet_points": ["bullet 1", "bullet 2", "..."] }\nReglas de bullet_points (obligatorias):\n- Cada bullet es un BENEFICIO en lenguaje natural, por ejemplo "Alcanza ramas altas sin esfuerzo gracias a su longitud ajustable". NUNCA uses el formato "Campo: valor" (no escribas "Materiales: acero" ni "Identificación: ...").\n- Deriva los beneficios de los datos técnicos y de los tipos de uso del producto.\n- OMITE cualquier categoría o dato que no exista: nunca escribas "null", "vacío", "sin dato" ni inventes.\n- Entre 3 y 8 bullets.`;
                 const descResp = await openai.chat.completions.create({
                     model: MODEL,
                     temperature: descProfile.temperature,
                     response_format: { type: 'json_object' },
                     messages: [
                         { role: 'system', content: descSystem },
-                        { role: 'user', content: productUser },
+                        { role: 'user', content: descUser },
                     ],
                 });
                 let descContent = descResp.choices[0].message.content || '{}';
