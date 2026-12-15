@@ -119,11 +119,12 @@ export async function POST(req: NextRequest) {
         const patch: Record<string, any> = {};
         const { data: artActual } = await supabaseAdmin
             .from('articulos')
-            .select('nombre, descripcion, atributos_especificos')
+            .select('nombre, descripcion, atributos_especificos, codigo_sat')
             .eq('articulo_id', articuloId)
             .maybeSingle();
 
         if (urlImagen) patch.url_imagen = urlImagen;
+        if (!artActual?.codigo_sat && fila.codigo_sat) patch.codigo_sat = fila.codigo_sat;
 
         const crudo = String(fila.descripcion ?? '').trim();
         const nombreActual = String(artActual?.nombre ?? '');

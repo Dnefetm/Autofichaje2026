@@ -5,6 +5,11 @@ import { supabase } from '@gestor/shared/lib/supabase';
 import { checkRateLimit } from '@gestor/shared/lib/rate-limiter';
 import logger from '@gestor/shared/lib/logger';
 import { getValidAccessToken, refreshMeliTokenAtomic } from '@gestor/shared/lib/meli-token';
+import {
+    sanitizeDaiAplicaciones,
+    normalizeVehicleKey,
+    normalizeLooseMatch,
+} from './meli-compat-sanitizer';
 
 export interface MeliPackageSnapshot {
     id: string;
@@ -1767,105 +1772,383 @@ export class MeliAdapter implements MarketplaceAdapter {
 
     /**
      * addCompatibilities — Escribe compatibilidades vehiculares de un ítem (autopartes).
-     * POST /items/{id}/compatibilities. Body real de MeLi: { products, products_families }.
+     * POST /items/{id}/compatibilities o /user-products/{upId}/compatibilities.
+     * Chunking automático en bloques <= 200 (límite por request de Mercado Libre).
      * creation_source se inyecta 'DEFAULT' si no viene.
      */
     async addCompatibilities(accountId: string, itemId: string, payload: any, userProductId?: string | null, categoryId?: string | null): Promise<any> {
         const accessToken = await this.getAccessToken(accountId);
-        const body: any = {};
-        // User Products requieren domain_id y category_id en la raíz del body.
-        if (userProductId) {
-            if (payload?.domain_id) body.domain_id = payload.domain_id;
-            if (categoryId) body.category_id = categoryId;
-        }
-        if (Array.isArray(payload?.products)) {
-            body.products = payload.products.map((p: any) => ({ creation_source: 'DEFAULT', ...p }));
-        }
-        if (Array.isArray(payload?.products_families)) {
-            body.products_families = payload.products_families.map((f: any) => ({ creation_source: 'DEFAULT', ...f }));
-        }
-        // User Products usan su propio recurso de compatibilidades.
         const endpoint = userProductId
             ? `https://api.mercadolibre.com/user-products/${userProductId}/compatibilities`
             : `https://api.mercadolibre.com/items/${itemId}/compatibilities`;
-        const resp = await axios.post(
-            endpoint,
-            body,
-            { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' } }
-        );
-        return resp.data;
+        const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
+        const MAX_CHUNK = 200;
+
+        const baseMeta: any = {};
+        if (userProductId) {
+            if (payload?.domain_id) baseMeta.domain_id = payload.domain_id;
+            if (categoryId) baseMeta.category_id = categoryId;
+        }
+
+        const rawProducts = Array.isArray(payload?.products)
+            ? payload.products.map((p: any) => ({ creation_source: 'DEFAULT', ...p }))
+            : [];
+        const rawFamilies = Array.isArray(payload?.products_families)
+            ? payload.products_families.map((f: any) => ({ creation_source: 'DEFAULT', ...f }))
+            : [];
+
+        // Si ambos arrays caben en 1 request, mantener 1 sola llamada idéntica a la original
+        if (rawProducts.length <= MAX_CHUNK && rawFamilies.length <= MAX_CHUNK) {
+            const body: any = { ...baseMeta };
+            if (Array.isArray(payload?.products)) body.products = rawProducts;
+            if (Array.isArray(payload?.products_families)) body.products_families = rawFamilies;
+            const resp = await axios.post(endpoint, body, { headers });
+            return { ...resp.data, chunks: 1 };
+        }
+
+        // Chunking secuencial > 200 para evitar rechazo HTTP 400 de MeLi
+        let totalCreated = 0;
+        let lastData: any = {};
+        let chunks = 0;
+
+        for (let i = 0; i < rawFamilies.length; i += MAX_CHUNK) {
+            const slice = rawFamilies.slice(i, i + MAX_CHUNK);
+            const body: any = { ...baseMeta, products_families: slice };
+            if (i === 0 && rawProducts.length > 0 && rawProducts.length <= MAX_CHUNK) {
+                body.products = rawProducts;
+            }
+            const resp = await axios.post(endpoint, body, { headers });
+            chunks++;
+            lastData = resp.data || {};
+            if (typeof resp.data?.created_compatibilities_count === 'number') {
+                totalCreated += resp.data.created_compatibilities_count;
+            }
+        }
+
+        if (rawProducts.length > MAX_CHUNK || (rawFamilies.length === 0 && rawProducts.length > 0)) {
+            for (let i = 0; i < rawProducts.length; i += MAX_CHUNK) {
+                const slice = rawProducts.slice(i, i + MAX_CHUNK);
+                const body: any = { ...baseMeta, products: slice };
+                const resp = await axios.post(endpoint, body, { headers });
+                chunks++;
+                lastData = resp.data || {};
+                if (typeof resp.data?.created_compatibilities_count === 'number') {
+                    totalCreated += resp.data.created_compatibilities_count;
+                }
+            }
+        }
+
+        return {
+            ...lastData,
+            created_compatibilities_count: totalCreated || lastData?.created_compatibilities_count || 0,
+            chunks,
+        };
     }
 
     /**
-     * resolveCompatibilityFamilies — Resuelve aplicaciones vehiculares (marca/modelo/año)
-     * a value_id del catálogo de MeLi vía top_values y arma products_families para el dominio
-     * MLM-CARS_AND_VANS_FOR_COMPATIBILITIES. Usa value_id cuando lo encuentra.
+     * resolveCompatibilityFamilies — Sanitiza aplicaciones vehiculares, consulta cache persistente
+     * (`meli_vehiculo_puente`) y `top_values` de MeLi (1 llamada por attr/brand en memoria),
+     * y arma `products_families` SOLO con BRAND y CAR_AND_VAN_MODEL resueltos oficialmente
+     * (sin emitir textos crudos tóxicos que provoquen HTTP 400).
      */
-    async resolveCompatibilityFamilies(accountId: string, aplicaciones: any[]): Promise<{ products_families: any[]; domain_id: string } | null> {
+    async resolveCompatibilityFamilies(
+        accountId: string,
+        aplicaciones: any[],
+    ): Promise<{
+        products_families: any[];
+        domain_id: string;
+        stats?: {
+            total_raw: number;
+            sanitized: number;
+            discarded: number;
+            resolved_families: number;
+            unresolved_models: string[];
+            cache_hits: number;
+            api_calls: number;
+        };
+    } | null> {
         if (!Array.isArray(aplicaciones) || aplicaciones.length === 0) return null;
         const DOMAIN = 'MLM-CARS_AND_VANS_FOR_COMPATIBILITIES';
+        const MAX_FAMILIES = 1000;
+        const NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+        const { valid, discarded } = sanitizeDaiAplicaciones(aplicaciones);
+        if (valid.length === 0) return null;
+
         const accessToken = await this.getAccessToken(accountId);
 
-        const brandCache = new Map<string, string>();
-        const modelCache = new Map<string, string>();
+        let apiCalls = 0;
+        let cacheHits = 0;
 
-        const topValueId = async (attrId: string, known: Array<{ id: string; value_id: string }>, name: string): Promise<string | null> => {
+        // Cache en memoria de la lista completa de top_values por (attrId, parentKey)
+        const topValuesListCache = new Map<string, Array<{ id: string; name: string }>>();
+        const brandResolvedCache = new Map<string, { id: string | null; name: string | null }>();
+        const modelResolvedCache = new Map<string, { id: string | null; name: string | null }>();
+        const pendingDbUpserts = new Map<string, {
+            domain_id: string;
+            attr_id: 'BRAND' | 'CAR_AND_VAN_MODEL';
+            parent_brand_id: string;
+            parent_model_id: string;
+            raw_key: string;
+            meli_value_id: string | null;
+            meli_value_name: string | null;
+            verified_at: string;
+        }>();
+
+        const dbReadCache = async (
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            parentBrandId: string,
+            keys: string[],
+        ): Promise<Map<string, { id: string | null; name: string | null }>> => {
+            const out = new Map<string, { id: string | null; name: string | null }>();
+            if (keys.length === 0) return out;
             try {
+                const { data } = await supabase
+                    .from('meli_vehiculo_puente')
+                    .select('raw_key, meli_value_id, meli_value_name, verified_at')
+                    .eq('domain_id', DOMAIN)
+                    .eq('attr_id', attrId)
+                    .eq('parent_brand_id', parentBrandId)
+                    .eq('parent_model_id', '')
+                    .in('raw_key', keys);
+                const nowMs = Date.now();
+                for (const row of data || []) {
+                    const verifiedMs = row.verified_at ? new Date(row.verified_at).getTime() : 0;
+                    // Si es cache negativo vencido (>7d), reintentar contra MeLi
+                    if (!row.meli_value_id && nowMs - verifiedMs > NEGATIVE_TTL_MS) continue;
+                    out.set(row.raw_key, {
+                        id: row.meli_value_id ? String(row.meli_value_id) : null,
+                        name: row.meli_value_name ? String(row.meli_value_name) : null,
+                    });
+                }
+            } catch {
+                // Fail-open si la tabla puente no estuviera disponible
+            }
+            return out;
+        };
+
+        const queueDbUpsert = (
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            parentBrandId: string,
+            rawKey: string,
+            meliValueId: string | null,
+            meliValueName: string | null,
+        ) => {
+            if (!rawKey) return;
+            const k = `${attrId}||${parentBrandId}||${rawKey}`;
+            pendingDbUpserts.set(k, {
+                domain_id: DOMAIN,
+                attr_id: attrId,
+                parent_brand_id: parentBrandId,
+                parent_model_id: '',
+                raw_key: rawKey,
+                meli_value_id: meliValueId,
+                meli_value_name: meliValueName,
+                verified_at: new Date().toISOString(),
+            });
+        };
+
+        const fetchTopValuesList = async (
+            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL',
+            known: Array<{ id: string; value_id: string }>,
+            parentKey: string,
+        ): Promise<Array<{ id: string; name: string }>> => {
+            const cKey = `${attrId}||${parentKey}`;
+            if (topValuesListCache.has(cKey)) return topValuesListCache.get(cKey)!;
+            try {
+                apiCalls++;
                 const resp = await axios.post(
                     `https://api.mercadolibre.com/catalog_domains/${DOMAIN}/attributes/${attrId}/top_values`,
                     known.length ? { known_attributes: known } : undefined,
-                    { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' } },
+                    { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }, timeout: 8000 },
                 );
-                const list = Array.isArray(resp.data) ? resp.data : [];
-                const hit = list.find((v: any) => String(v?.name ?? '').trim().toLowerCase() === name.trim().toLowerCase());
-                return hit?.id ? String(hit.id) : null;
+                const list = (Array.isArray(resp.data) ? resp.data : [])
+                    .filter((v: any) => v?.id && v?.name)
+                    .map((v: any) => ({ id: String(v.id), name: String(v.name) }));
+                topValuesListCache.set(cKey, list);
+                return list;
             } catch {
-                return null;
+                topValuesListCache.set(cKey, []);
+                return [];
             }
         };
 
+        const matchCandidatesInList = (
+            list: Array<{ id: string; name: string }>,
+            candidates: string[],
+        ): { id: string; name: string; matchedCandidate: string } | null => {
+            if (list.length === 0) return null;
+            // Pasada 1: coincidencia exacta normalizada (sin acentos, lowercase)
+            for (const cand of candidates) {
+                const target = normalizeVehicleKey(cand);
+                if (!target) continue;
+                const hit = list.find((v) => normalizeVehicleKey(v.name) === target);
+                if (hit) return { ...hit, matchedCandidate: cand };
+            }
+            // Pasada 2: coincidencia laxa (sin guiones ni espacios: MERCEDES-BENZ vs MERCEDES BENZ, CR-V vs CRV)
+            for (const cand of candidates) {
+                const target = normalizeLooseMatch(cand);
+                if (!target) continue;
+                const hit = list.find((v) => normalizeLooseMatch(v.name) === target);
+                if (hit) return { ...hit, matchedCandidate: cand };
+            }
+            return null;
+        };
+
+        // Pre-cargar marcas conocidas desde meli_vehiculo_puente en 1 sola query
+        const allBrandKeys = Array.from(
+            new Set(valid.flatMap((v) => v.brandCandidates.map((c) => normalizeVehicleKey(c))).filter(Boolean)),
+        );
+        const brandDbHits = await dbReadCache('BRAND', '', allBrandKeys);
+
         const families: any[] = [];
         const seen = new Set<string>();
-        for (const a of aplicaciones) {
-            const marca = String(a?.marca ?? '').trim();
-            const modelo = String(a?.modelo ?? '').trim();
-            if (!marca || !modelo) continue;
+        const unresolvedModels: string[] = [];
 
-            if (!brandCache.has(marca)) {
-                brandCache.set(marca, (await topValueId('BRAND', [], marca)) || '');
+        for (const app of valid) {
+            const brandCandKeys = app.brandCandidates.map((c) => normalizeVehicleKey(c)).filter(Boolean);
+            let brandHit: { id: string | null; name: string | null } | undefined =
+                brandResolvedCache.get(app.brandKey);
+
+            if (!brandHit) {
+                // Buscar en el batch precargado de BD
+                for (const bk of brandCandKeys) {
+                    const hit = brandDbHits.get(bk);
+                    if (hit && hit.id) {
+                        brandHit = hit;
+                        cacheHits++;
+                        break;
+                    }
+                }
+                if (!brandHit) {
+                    // Si todos los candidatos estaban cacheados como negativos, respetarlo
+                    const allNegative = brandCandKeys.length > 0 && brandCandKeys.every((bk) => brandDbHits.has(bk));
+                    if (allNegative) {
+                        brandHit = { id: null, name: null };
+                        cacheHits++;
+                    }
+                }
+                if (!brandHit) {
+                    const brandList = await fetchTopValuesList('BRAND', [], '');
+                    const matched = matchCandidatesInList(brandList, app.brandCandidates);
+                    if (matched) {
+                        brandHit = { id: matched.id, name: matched.name };
+                        queueDbUpsert('BRAND', '', normalizeVehicleKey(matched.matchedCandidate), matched.id, matched.name);
+                        if (app.brandKey !== normalizeVehicleKey(matched.matchedCandidate)) {
+                            queueDbUpsert('BRAND', '', app.brandKey, matched.id, matched.name);
+                        }
+                    } else {
+                        brandHit = { id: null, name: null };
+                        if (brandList.length > 0) {
+                            queueDbUpsert('BRAND', '', app.brandKey, null, null);
+                        }
+                    }
+                }
+                brandResolvedCache.set(app.brandKey, brandHit);
             }
-            const brandId = brandCache.get(marca) || null;
 
-            const modelKey = `${marca}||${modelo}`;
-            if (!modelCache.has(modelKey)) {
-                modelCache.set(modelKey, brandId ? ((await topValueId('CAR_AND_VAN_MODEL', [{ id: 'BRAND', value_id: brandId }], modelo)) || '') : '');
+            if (!brandHit?.id) {
+                unresolvedModels.push(`${app.rawBrand} | ${app.rawModel} (sin marca MeLi)`);
+                continue;
             }
-            const modelId = modelCache.get(modelKey) || null;
+            const brandId = brandHit.id;
 
-            const anioIni = parseInt(String(a?.anio ?? ''), 10);
-            const anioFin = parseInt(String(a?.anioF ?? ''), 10);
-            const anios: number[] = [];
-            if (!isNaN(anioIni) && anioIni >= 1900 && anioIni <= 2100) {
-                const fin = (!isNaN(anioFin) && anioFin >= anioIni && anioFin <= 2100) ? anioFin : anioIni;
-                for (let y = anioIni; y <= fin && anios.length < 40; y++) anios.push(y);
+            const modelMemKey = `${brandId}||${app.modelKey}`;
+            let modelHit = modelResolvedCache.get(modelMemKey);
+            if (!modelHit) {
+                const modelCandKeys = app.modelCandidates.map((c) => normalizeVehicleKey(c)).filter(Boolean);
+                const modelDbHits = await dbReadCache('CAR_AND_VAN_MODEL', brandId, modelCandKeys);
+
+                for (const mk of modelCandKeys) {
+                    const hit = modelDbHits.get(mk);
+                    if (hit && hit.id) {
+                        modelHit = hit;
+                        cacheHits++;
+                        break;
+                    }
+                }
+                if (!modelHit) {
+                    const allNegative = modelCandKeys.length > 0 && modelCandKeys.every((mk) => modelDbHits.has(mk));
+                    if (allNegative) {
+                        modelHit = { id: null, name: null };
+                        cacheHits++;
+                    }
+                }
+                if (!modelHit) {
+                    const modelList = await fetchTopValuesList(
+                        'CAR_AND_VAN_MODEL',
+                        [{ id: 'BRAND', value_id: brandId }],
+                        brandId,
+                    );
+                    const matched = matchCandidatesInList(modelList, app.modelCandidates);
+                    if (matched) {
+                        modelHit = { id: matched.id, name: matched.name };
+                        queueDbUpsert('CAR_AND_VAN_MODEL', brandId, normalizeVehicleKey(matched.matchedCandidate), matched.id, matched.name);
+                        if (app.modelKey !== normalizeVehicleKey(matched.matchedCandidate)) {
+                            queueDbUpsert('CAR_AND_VAN_MODEL', brandId, app.modelKey, matched.id, matched.name);
+                        }
+                    } else {
+                        modelHit = { id: null, name: null };
+                        if (modelList.length > 0) {
+                            queueDbUpsert('CAR_AND_VAN_MODEL', brandId, app.modelKey, null, null);
+                        }
+                    }
+                }
+                modelResolvedCache.set(modelMemKey, modelHit);
             }
-            if (anios.length === 0) anios.push(-1);
 
-            for (const y of anios) {
+            // Regla crítica anti-regresión: NUNCA emitir value_name crudo si falta brandId o modelId
+            if (!modelHit?.id) {
+                unresolvedModels.push(`${app.rawBrand} | ${app.rawModel}`);
+                continue;
+            }
+            const modelId = modelHit.id;
+
+            for (const y of app.years) {
                 const key = `${brandId}||${modelId}||${y}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
-                const attributes: any[] = [];
-                if (brandId) attributes.push({ id: 'BRAND', value_id: brandId });
-                else attributes.push({ id: 'BRAND', value_name: marca });
-                if (modelId) attributes.push({ id: 'CAR_AND_VAN_MODEL', value_id: modelId });
-                else attributes.push({ id: 'CAR_AND_VAN_MODEL', value_name: modelo });
-                if (y > 0) attributes.push({ id: 'YEAR', value_name: String(y) });
-                families.push({ domain_id: DOMAIN, attributes });
+                families.push({
+                    domain_id: DOMAIN,
+                    attributes: [
+                        { id: 'BRAND', value_id: brandId },
+                        { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
+                        { id: 'YEAR', value_name: String(y) },
+                    ],
+                });
+                if (families.length >= MAX_FAMILIES) break;
             }
-            if (families.length >= 200) break;
+            if (families.length >= MAX_FAMILIES) break;
         }
-        return families.length > 0 ? { products_families: families, domain_id: DOMAIN } : null;
+
+        // Persistir cache puente en lote (best-effort)
+        if (pendingDbUpserts.size > 0) {
+            try {
+                await supabase
+                    .from('meli_vehiculo_puente')
+                    .upsert(Array.from(pendingDbUpserts.values()), {
+                        onConflict: 'domain_id,attr_id,parent_brand_id,parent_model_id,raw_key',
+                    });
+            } catch {
+                // No bloquear publicación por fallo en escritura de cache
+            }
+        }
+
+        return families.length > 0
+            ? {
+                  products_families: families,
+                  domain_id: DOMAIN,
+                  stats: {
+                      total_raw: aplicaciones.length,
+                      sanitized: valid.length,
+                      discarded: discarded.length,
+                      resolved_families: families.length,
+                      unresolved_models: Array.from(new Set(unresolvedModels)).slice(0, 25),
+                      cache_hits: cacheHits,
+                      api_calls: apiCalls,
+                  },
+              }
+            : null;
     }
 
     /**

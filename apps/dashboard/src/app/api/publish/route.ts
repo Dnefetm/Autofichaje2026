@@ -99,40 +99,6 @@ function resolvePublicationData(articulo: any, ficha: any | null, source: any | 
     };
 }
 
-/** Convierte las aplicaciones vehiculares de DAI al contrato de compatibilidades de MeLi (products_families). */
-function buildCompatibilitiesFromAplicaciones(aplicaciones: any[] | null | undefined): { products_families: any[]; domain_id?: string } | null {
-    if (!Array.isArray(aplicaciones) || aplicaciones.length === 0) return null;
-    const DOMAIN = 'MLM-CARS_AND_VANS_FOR_COMPATIBILITIES';
-    const families: any[] = [];
-    const seen = new Set<string>();
-    for (const a of aplicaciones) {
-        const marca = String(a?.marca ?? '').trim();
-        const modelo = String(a?.modelo ?? '').trim();
-        if (!marca || !modelo) continue;
-        const anioIni = parseInt(String(a?.anio ?? ''), 10);
-        const anioFin = parseInt(String(a?.anioF ?? ''), 10);
-        const anios: number[] = [];
-        if (!isNaN(anioIni) && anioIni >= 1900 && anioIni <= 2100) {
-            const fin = (!isNaN(anioFin) && anioFin >= anioIni && anioFin <= 2100) ? anioFin : anioIni;
-            for (let y = anioIni; y <= fin && anios.length < 40; y++) anios.push(y);
-        }
-        if (anios.length === 0) anios.push(-1); // sin año
-        for (const y of anios) {
-            const key = `${marca}||${modelo}||${y}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            const attributes: any[] = [
-                { id: 'BRAND', value_name: marca },
-                { id: 'CAR_AND_VAN_MODEL', value_name: modelo },
-            ];
-            if (y > 0) attributes.push({ id: 'YEAR', value_name: String(y) });
-            families.push({ domain_id: DOMAIN, attributes });
-        }
-        if (families.length >= 200) break;
-    }
-    return families.length > 0 ? { products_families: families, domain_id: DOMAIN } : null;
-}
-
 /** Garantiza que una imagen cumpla el mínimo de MeLi (lado mayor >= 500px, menor >= 250px). */
 async function ensureImageSize(url: string): Promise<string> {
     try {
@@ -2086,6 +2052,7 @@ export async function POST(req: NextRequest) {
 
         // -- 12.5 Compatibilidades vehiculares (autopartes): opcional, no bloqueante --
         let effectiveCompatibilities = compatibilities || inheritedSourceCompat;
+        let compatResolveErr: string | null = null;
         if (!effectiveCompatibilities || ((effectiveCompatibilities.products || []).length === 0 && (effectiveCompatibilities.products_families || []).length === 0)) {
             const aplicaciones = resolved.atributos_especificos && typeof resolved.atributos_especificos === 'object'
                 ? (resolved.atributos_especificos as any).compatibilidades
@@ -2093,8 +2060,10 @@ export async function POST(req: NextRequest) {
             if (Array.isArray(aplicaciones) && aplicaciones.length > 0) {
                 try {
                     effectiveCompatibilities = await (meli as any).resolveCompatibilityFamilies(marketplace_id, aplicaciones);
-                } catch (e) {
-                    effectiveCompatibilities = buildCompatibilitiesFromAplicaciones(aplicaciones);
+                } catch (e: any) {
+                    // Nunca caer a textos crudos sin value_id (evita HTTP 400 que aborta todo el lote)
+                    compatResolveErr = e?.message || String(e);
+                    effectiveCompatibilities = null;
                 }
             } else {
                 effectiveCompatibilities = null;
@@ -2104,12 +2073,20 @@ export async function POST(req: NextRequest) {
             try {
                 const compRes = await (meli as any).addCompatibilities(marketplace_id, created.item_id, effectiveCompatibilities, created.user_product_id, category_id);
                 const enviadas = (effectiveCompatibilities.products?.length ?? 0) + (effectiveCompatibilities.products_families?.length ?? 0);
-                trace.paso_12_5_compatibilidades = { ok: true, enviadas, created_compatibilities_count: compRes?.created_compatibilities_count ?? null };
+                trace.paso_12_5_compatibilidades = {
+                    ok: true,
+                    enviadas,
+                    created_compatibilities_count: compRes?.created_compatibilities_count ?? null,
+                    chunks: compRes?.chunks ?? 1,
+                    stats: (effectiveCompatibilities as any)?.stats ?? undefined,
+                };
             } catch (compErr: any) {
                 trace.paso_12_5_compatibilidades = { error: compErr.message || String(compErr) };
             }
+        } else if (compatResolveErr) {
+            trace.paso_12_5_compatibilidades = { error: `resolveCompatibilityFamilies: ${compatResolveErr}` };
         } else {
-            trace.paso_12_5_compatibilidades = { omitido: 'Sin compatibilidades en el request ni en el artículo' };
+            trace.paso_12_5_compatibilidades = { omitido: 'Sin compatibilidades válidas resueltas para MeLi' };
         }
 
         // -- 13. Descripción: va a la TRADICIONAL (la de catálogo la aporta MeLi) --
