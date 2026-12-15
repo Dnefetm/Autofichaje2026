@@ -1,11 +1,23 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from 'react';
+import { supabase } from '@/lib/supabase';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { Card } from '@/components/ui/Card';
 import { Btn } from '@/components/ui/Btn';
 import { Page } from '@/components/ui/Page';
-import { Search, CheckCircle2, ExternalLink, Layers, Square, ArrowRight } from 'lucide-react';
+import {
+    Search,
+    CheckCircle2,
+    ExternalLink,
+    Layers,
+    Square,
+    ArrowRight,
+    Send,
+    X,
+    RefreshCw,
+    AlertCircle,
+} from 'lucide-react';
 import Link from 'next/link';
 
 interface FilaDai {
@@ -17,17 +29,46 @@ interface FilaDai {
     ficha_articulo_id: string | null;
 }
 
+interface SelectedSku {
+    sku: string;
+    descripcion: string;
+    articulo_id: string | null;
+}
+
 interface LoteProgress {
     running: boolean;
+    mode: 'prepare' | 'publish';
     total: number;
     procesados: number;
     exitosos: number;
     errores: number;
+    encolados: number;
     actual: string | null;
     cancelado: boolean;
+    readyArticuloIds: string[];
+}
+
+interface PublishJob {
+    id: string;
+    status: string;
+    payload: any;
+    attempts: number;
+    error_log: string | null;
+    created_at: string;
+    processed_at: string | null;
+}
+
+interface QueueCounts {
+    pending: number;
+    processing: number;
+    completed: number;
+    failed: number;
 }
 
 export default function PublicarDaiPage() {
+    const [accounts, setAccounts] = useState<{ id: string; account_name: string }[]>([]);
+    const [accountId, setAccountId] = useState<string>('');
+
     const [filas, setFilas] = useState<FilaDai[]>([]);
     const [totalDisponible, setTotalDisponible] = useState<number | null>(null);
     const [page, setPage] = useState(1);
@@ -40,30 +81,94 @@ export default function PublicarDaiPage() {
 
     const [loading, setLoading] = useState(false);
     const [preparando, setPreparando] = useState<string | null>(null);
+    const [publicandoSku, setPublicandoSku] = useState<string | null>(null);
     const [resultado, setResultado] = useState<Record<string, any>>({});
+    const [publishMsg, setPublishMsg] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [proveedor, setProveedor] = useState('DAI Autopartes');
 
-    const [seleccionados, setSeleccionados] = useState<Set<string>>(new Set());
+    // Selección persistente entre búsquedas y páginas
+    const [seleccionados, setSeleccionados] = useState<Record<string, SelectedSku>>({});
     const [incluir360, setIncluir360] = useState(true);
     const [lote, setLote] = useState<LoteProgress>({
         running: false,
+        mode: 'publish',
         total: 0,
         procesados: 0,
         exitosos: 0,
         errores: 0,
+        encolados: 0,
         actual: null,
         cancelado: false,
+        readyArticuloIds: [],
     });
     const cancelRef = useRef(false);
+
+    // Cola y publicaciones existentes
+    const [publicados, setPublicados] = useState<Record<string, string[]>>({});
+    const [queueJobs, setQueueJobs] = useState<PublishJob[]>([]);
+    const [queueCounts, setQueueCounts] = useState<QueueCounts>({
+        pending: 0,
+        processing: 0,
+        completed: 0,
+        failed: 0,
+    });
+    const [loadingQueue, setLoadingQueue] = useState(false);
 
     useEffect(() => {
         const sp = new URLSearchParams(window.location.search);
         const p = sp.get('proveedor') || 'DAI Autopartes';
         setProveedor(p);
+
+        supabase
+            .from('marketplace_configs')
+            .select('id, account_name')
+            .eq('is_active', true)
+            .then(({ data }) => {
+                if (data?.length) {
+                    setAccounts(data);
+                    setAccountId(data[0].id);
+                }
+            });
+
         cargar('', p, undefined, 1);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    async function cargarCola(acct: string = accountId, list: FilaDai[] = filas) {
+        if (!acct) return;
+        setLoadingQueue(true);
+        try {
+            const artIds = Array.from(
+                new Set(
+                    list
+                        .map((f) => resultado[f.sku_proveedor]?.articulo_id || f.ficha_articulo_id)
+                        .filter(Boolean) as string[],
+                ),
+            ).slice(0, 50);
+
+            const qs = new URLSearchParams({ account_id: acct });
+            if (artIds.length > 0) qs.set('articulo_ids', artIds.join(','));
+
+            const res = await fetch(`/api/publish/batch?${qs.toString()}`);
+            const d = await res.json();
+            if (d.ok) {
+                setQueueJobs(d.jobs || []);
+                if (d.counts) setQueueCounts(d.counts);
+                if (d.publicados) setPublicados(d.publicados);
+            }
+        } catch {
+            // No bloquear la pantalla si falla refresco de cola
+        } finally {
+            setLoadingQueue(false);
+        }
+    }
+
+    useEffect(() => {
+        if (!accountId) return;
+        cargarCola(accountId, filas);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [accountId, filas]);
 
     async function cargar(
         term: string,
@@ -71,7 +176,8 @@ export default function PublicarDaiPage() {
         overrides?: { soloSinFicha?: boolean; minCosto?: string; conEan?: boolean; conSat?: boolean },
         targetPage: number = 1,
     ) {
-        setLoading(true); setError(null);
+        setLoading(true);
+        setError(null);
         const effSoloSin = overrides?.soloSinFicha ?? soloSinFicha;
         const effMinCosto = overrides?.minCosto ?? minCosto;
         const effConEan = overrides?.conEan ?? conEan;
@@ -97,9 +203,19 @@ export default function PublicarDaiPage() {
             setPage(cleanPage);
             setHasMore(Boolean(d.has_more));
             setTotalDisponible(typeof d.total === 'number' ? d.total : null);
-            // Mantener solo selecciones presentes en la lista visible actual
-            const visibles = new Set(list.map((f) => f.sku_proveedor));
-            setSeleccionados((prev) => new Set(Array.from(prev).filter((s) => visibles.has(s))));
+
+            // Actualizar articulo_id de SKUs seleccionados si aparecen en esta vista (SIN borrar selecciones previas)
+            setSeleccionados((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const f of list) {
+                    if (next[f.sku_proveedor] && f.ficha_articulo_id && next[f.sku_proveedor].articulo_id !== f.ficha_articulo_id) {
+                        next[f.sku_proveedor] = { ...next[f.sku_proveedor], articulo_id: f.ficha_articulo_id };
+                        changed = true;
+                    }
+                }
+                return changed ? next : prev;
+            });
         } catch (e: any) {
             setError(e.message);
         } finally {
@@ -107,17 +223,57 @@ export default function PublicarDaiPage() {
         }
     }
 
+    async function prepararSkuInterno(sku: string): Promise<{ ok: boolean; articulo_id: string | null; merged: any }> {
+        const rp = await fetch('/api/dai/preparar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sku, proveedor }),
+        });
+        const dp = await rp.json();
+        let merged = dp;
+        if (dp.ok && dp.articulo_id && !dp.alias_error) {
+            setFilas((prev) => prev.map((x) => (x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x)));
+            setSeleccionados((prev) =>
+                prev[sku] ? { ...prev, [sku]: { ...prev[sku], articulo_id: dp.articulo_id } } : prev,
+            );
+            if (incluir360 && proveedor === 'DAI Autopartes' && dp.w360) {
+                try {
+                    const r360 = await fetch('/api/dai/capturar-360', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ codigo: sku, articulo_id: dp.articulo_id }),
+                    });
+                    const d360 = await r360.json();
+                    merged = { ...dp, capturadas360: d360.capturadas, frames360: d360.frames_disponibles };
+                } catch {
+                    /* no abortar lote si falla 360 opcional */
+                }
+            }
+            return { ok: true, articulo_id: dp.articulo_id, merged };
+        }
+        if (dp.ok && dp.articulo_id) {
+            setFilas((prev) => prev.map((x) => (x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x)));
+            merged = { ...dp, ok: false, error: `Error al vincular alias: ${dp.alias_error}` };
+        }
+        return { ok: false, articulo_id: null, merged };
+    }
+
     async function preparar(sku: string) {
-        setPreparando(sku); setError(null);
+        setPreparando(sku);
+        setError(null);
         try {
             const r = await fetch('/api/dai/preparar', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ sku, proveedor }),
             });
             const d = await r.json();
             setResultado((prev) => ({ ...prev, [sku]: d }));
             if (d.ok && d.articulo_id) {
-                setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: d.articulo_id } : x));
+                setFilas((prev) => prev.map((x) => (x.sku_proveedor === sku ? { ...x, ficha_articulo_id: d.articulo_id } : x)));
+                setSeleccionados((prev) =>
+                    prev[sku] ? { ...prev, [sku]: { ...prev[sku], articulo_id: d.articulo_id } } : prev,
+                );
             }
             if (d.alias_error) setError(`Error al vincular el alias: ${d.alias_error}`);
         } catch (e: any) {
@@ -127,101 +283,232 @@ export default function PublicarDaiPage() {
         }
     }
 
-    async function prepararLote() {
-        const skus = filas.map((f) => f.sku_proveedor).filter((s) => seleccionados.has(s));
-        if (skus.length === 0 || lote.running) return;
+    async function encolarPublicacion(articuloIds: string[]): Promise<{ ok: boolean; enqueued: number; error?: string }> {
+        if (!accountId) return { ok: false, enqueued: 0, error: 'Selecciona una cuenta de destino MeLi.' };
+        const uniqueIds = Array.from(new Set(articuloIds.filter(Boolean)));
+        if (uniqueIds.length === 0) return { ok: false, enqueued: 0, error: 'No hay artículos listos para publicar.' };
+
+        const res = await fetch('/api/publish/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                items: uniqueIds.map((articulo_id) => ({
+                    articulo_id,
+                    marketplace_id: accountId,
+                    listing_type_id: 'gold_special',
+                })),
+            }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+            return { ok: false, enqueued: 0, error: data?.error || `HTTP ${res.status}` };
+        }
+        return { ok: true, enqueued: Number(data.enqueued ?? uniqueIds.length) };
+    }
+
+    async function ejecutarLote(mode: 'prepare' | 'publish') {
+        const items = Object.values(seleccionados);
+        if (items.length === 0 || lote.running) return;
+        if (mode === 'publish' && !accountId) {
+            setError('Selecciona una cuenta de destino MeLi antes de publicar.');
+            return;
+        }
+
         cancelRef.current = false;
         setError(null);
-        setLote({ running: true, total: skus.length, procesados: 0, exitosos: 0, errores: 0, actual: skus[0], cancelado: false });
+        setPublishMsg(null);
+        setLote({
+            running: true,
+            mode,
+            total: items.length,
+            procesados: 0,
+            exitosos: 0,
+            errores: 0,
+            encolados: 0,
+            actual: items[0].sku,
+            cancelado: false,
+            readyArticuloIds: [],
+        });
 
         let okCount = 0;
         let errCount = 0;
         let doneCount = 0;
+        const readyIds: string[] = [];
 
-        for (const sku of skus) {
+        for (const item of items) {
             if (cancelRef.current) break;
-            setLote({ running: true, total: skus.length, procesados: doneCount, exitosos: okCount, errores: errCount, actual: sku, cancelado: false });
+            setLote({
+                running: true,
+                mode,
+                total: items.length,
+                procesados: doneCount,
+                exitosos: okCount,
+                errores: errCount,
+                encolados: 0,
+                actual: item.sku,
+                cancelado: false,
+                readyArticuloIds: readyIds,
+            });
             try {
-                const rp = await fetch('/api/dai/preparar', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sku, proveedor }),
-                });
-                const dp = await rp.json();
-                let merged = dp;
-                if (dp.ok && dp.articulo_id && !dp.alias_error) {
-                    setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x));
-                    if (incluir360 && proveedor === 'DAI Autopartes' && dp.w360) {
-                        try {
-                            const r360 = await fetch('/api/dai/capturar-360', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ codigo: sku, articulo_id: dp.articulo_id }),
-                            });
-                            const d360 = await r360.json();
-                            merged = { ...dp, capturadas360: d360.capturadas, frames360: d360.frames_disponibles };
-                        } catch { /* no abortar lote si falla 360 opcional */ }
-                    }
+                // En modo publicar: si el SKU ya tiene ficha en BD/estado, no re-preparamos innecesariamente
+                const existingArtId = artIdDe(item.sku) || item.articulo_id;
+                if (mode === 'publish' && existingArtId) {
+                    readyIds.push(existingArtId);
                     okCount++;
                 } else {
-                    if (dp.ok && dp.articulo_id) {
-                        setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x));
-                        merged = { ...dp, ok: false, error: `Error al vincular alias: ${dp.alias_error}` };
+                    const prep = await prepararSkuInterno(item.sku);
+                    setResultado((prev) => ({ ...prev, [item.sku]: prep.merged }));
+                    if (prep.ok && prep.articulo_id) {
+                        readyIds.push(prep.articulo_id);
+                        okCount++;
+                    } else {
+                        errCount++;
                     }
-                    errCount++;
                 }
-                setResultado((prev) => ({ ...prev, [sku]: merged }));
             } catch (e: any) {
                 errCount++;
-                setResultado((prev) => ({ ...prev, [sku]: { ok: false, error: e?.message || 'Error de red' } }));
+                setResultado((prev) => ({ ...prev, [item.sku]: { ok: false, error: e?.message || 'Error de red' } }));
             }
             doneCount++;
         }
 
+        let encoladosCount = 0;
+        if (mode === 'publish' && !cancelRef.current && readyIds.length > 0) {
+            try {
+                const pub = await encolarPublicacion(readyIds);
+                if (pub.ok) {
+                    encoladosCount = pub.enqueued;
+                    setPublishMsg(`${pub.enqueued} publicación(es) enviada(s) a MeLi y worker activado.`);
+                    setSeleccionados({});
+                    await cargarCola(accountId, filas);
+                } else {
+                    setError(pub.error || 'Error al encolar publicación');
+                }
+            } catch (e: any) {
+                setError(e?.message || 'Error al encolar publicación');
+            }
+        }
+
         setLote({
             running: false,
-            total: skus.length,
+            mode,
+            total: items.length,
             procesados: doneCount,
             exitosos: okCount,
             errores: errCount,
+            encolados: encoladosCount,
             actual: null,
             cancelado: cancelRef.current,
+            readyArticuloIds: readyIds,
         });
+    }
+
+    async function publicarPreparadosAhora() {
+        const ids = lote.readyArticuloIds.length > 0
+            ? lote.readyArticuloIds
+            : Object.values(seleccionados).map((s) => artIdDe(s.sku) || s.articulo_id).filter(Boolean) as string[];
+        if (ids.length === 0) return;
+        setError(null);
+        setPublishMsg(null);
+        try {
+            const pub = await encolarPublicacion(ids);
+            if (!pub.ok) {
+                setError(pub.error || 'No se pudo enviar a publicar');
+                return;
+            }
+            setPublishMsg(`${pub.enqueued} publicación(es) enviada(s) a MeLi y worker activado.`);
+            setSeleccionados({});
+            setLote((prev) => ({ ...prev, encolados: pub.enqueued }));
+            await cargarCola(accountId, filas);
+        } catch (e: any) {
+            setError(e?.message || 'Error de red');
+        }
+    }
+
+    async function publicarUno(sku: string, artId: string) {
+        if (!accountId) {
+            setError('Selecciona una cuenta de destino MeLi antes de publicar.');
+            return;
+        }
+        setPublicandoSku(sku);
+        setError(null);
+        setPublishMsg(null);
+        try {
+            const pub = await encolarPublicacion([artId]);
+            if (!pub.ok) {
+                setError(pub.error || `Error publicando ${sku}`);
+                return;
+            }
+            setPublishMsg(`SKU ${sku} enviado a cola de publicación (worker activado).`);
+            await cargarCola(accountId, filas);
+        } catch (e: any) {
+            setError(e?.message || 'Error de red');
+        } finally {
+            setPublicandoSku(null);
+        }
     }
 
     function artIdDe(sku: string): string | null {
         return resultado[sku]?.articulo_id || filas.find((x) => x.sku_proveedor === sku)?.ficha_articulo_id || null;
     }
 
-    function toggleSku(sku: string) {
+    function toggleFila(f: FilaDai) {
         setSeleccionados((prev) => {
-            const next = new Set(prev);
-            if (next.has(sku)) next.delete(sku);
-            else next.add(sku);
+            const next = { ...prev };
+            if (next[f.sku_proveedor]) {
+                delete next[f.sku_proveedor];
+            } else {
+                next[f.sku_proveedor] = {
+                    sku: f.sku_proveedor,
+                    descripcion: f.descripcion,
+                    articulo_id: artIdDe(f.sku_proveedor),
+                };
+            }
             return next;
         });
     }
 
-    const todosVisiblesSeleccionados = filas.length > 0 && filas.every((f) => seleccionados.has(f.sku_proveedor));
+    const todosVisiblesSeleccionados = filas.length > 0 && filas.every((f) => Boolean(seleccionados[f.sku_proveedor]));
     function toggleTodosVisibles() {
-        if (todosVisiblesSeleccionados) {
-            setSeleccionados(new Set());
-        } else {
-            setSeleccionados(new Set(filas.map((f) => f.sku_proveedor)));
-        }
+        setSeleccionados((prev) => {
+            const next = { ...prev };
+            if (todosVisiblesSeleccionados) {
+                for (const f of filas) delete next[f.sku_proveedor];
+            } else {
+                for (const f of filas) {
+                    next[f.sku_proveedor] = {
+                        sku: f.sku_proveedor,
+                        descripcion: f.descripcion,
+                        articulo_id: artIdDe(f.sku_proveedor),
+                    };
+                }
+            }
+            return next;
+        });
     }
 
     async function borrar(sku: string) {
         const artId = artIdDe(sku);
         if (!artId) return;
         if (!confirm(`¿Borrar la ficha del código ${sku} del catálogo? Podrás prepararlo de nuevo desde cero.`)) return;
-        setPreparando(sku); setError(null);
+        setPreparando(sku);
+        setError(null);
         try {
             const r = await fetch(`/api/catalog/${artId}`, { method: 'DELETE' });
             const d = await r.json();
-            if (!d.ok) { setError(d.error || 'No se pudo borrar'); return; }
-            setResultado((prev) => { const n = { ...prev }; delete n[sku]; return n; });
-            setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: null } : x));
+            if (!d.ok) {
+                setError(d.error || 'No se pudo borrar');
+                return;
+            }
+            setResultado((prev) => {
+                const n = { ...prev };
+                delete n[sku];
+                return n;
+            });
+            setFilas((prev) => prev.map((x) => (x.sku_proveedor === sku ? { ...x, ficha_articulo_id: null } : x)));
+            setSeleccionados((prev) =>
+                prev[sku] ? { ...prev, [sku]: { ...prev[sku], articulo_id: null } } : prev,
+            );
         } catch (e: any) {
             setError(e.message);
         } finally {
@@ -230,22 +517,42 @@ export default function PublicarDaiPage() {
     }
 
     async function capturar360(sku: string) {
-        setPreparando(sku); setError(null);
+        setPreparando(sku);
+        setError(null);
         try {
             let artId = artIdDe(sku);
             if (!artId) {
-                const rp = await fetch('/api/dai/preparar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sku, proveedor }) });
+                const rp = await fetch('/api/dai/preparar', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sku, proveedor }),
+                });
                 const dp = await rp.json();
                 if (!dp.ok) throw new Error(dp.error);
                 artId = dp.articulo_id;
                 setResultado((prev) => ({ ...prev, [sku]: dp }));
-                setFilas((prev) => prev.map((x) => x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x));
+                setFilas((prev) => prev.map((x) => (x.sku_proveedor === sku ? { ...x, ficha_articulo_id: dp.articulo_id } : x)));
+                setSeleccionados((prev) =>
+                    prev[sku] ? { ...prev, [sku]: { ...prev[sku], articulo_id: dp.articulo_id } } : prev,
+                );
             }
-            const r = await fetch('/api/dai/capturar-360', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codigo: sku, articulo_id: artId }) });
+            const r = await fetch('/api/dai/capturar-360', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ codigo: sku, articulo_id: artId }),
+            });
             const d = await r.json();
-            if (!d.ok) { setError(d.error || 'Error al capturar 360'); return; }
-            if (d.capturadas === 0) setError(`No se capturó ningún frame (${d.frames_disponibles ?? 0} disponibles). Verifica que el código tenga vista 360 en DAI.`);
-            setResultado((prev) => ({ ...prev, [sku]: { ...(prev[sku] || {}), capturadas360: d.capturadas, frames360: d.frames_disponibles } }));
+            if (!d.ok) {
+                setError(d.error || 'Error al capturar 360');
+                return;
+            }
+            if (d.capturadas === 0) {
+                setError(`No se capturó ningún frame (${d.frames_disponibles ?? 0} disponibles). Verifica que el código tenga vista 360 en DAI.`);
+            }
+            setResultado((prev) => ({
+                ...prev,
+                [sku]: { ...(prev[sku] || {}), capturadas360: d.capturadas, frames360: d.frames_disponibles },
+            }));
         } catch (e: any) {
             setError(e.message);
         } finally {
@@ -253,6 +560,8 @@ export default function PublicarDaiPage() {
         }
     }
 
+    const listaSeleccionados = Object.values(seleccionados);
+    const totalSeleccionados = listaSeleccionados.length;
     const marcaLote = proveedor === 'DAI Autopartes' ? 'DAI' : proveedor;
 
     return (
@@ -260,22 +569,23 @@ export default function PublicarDaiPage() {
             <Page>
                 <PageHeader
                     title="Publicar desde lista de precios"
-                    description={`Proveedor: ${proveedor} · Prepara fichas individuales o por lote antes de enviar a publicación masiva.`}
+                    description={`Proveedor: ${proveedor} · Selecciona los códigos que quieras (puedes buscar varios seguidos sin perder la selección) y publícalos directo en MeLi.`}
                     actions={
                         <Link href={`/catalog/publicar-lote?marca=${encodeURIComponent(marcaLote)}`}>
                             <Btn size="sm" variant="ghost">
-                                Ir a Publicar en Lote <ArrowRight className="w-3.5 h-3.5 ml-1" />
+                                Catálogo general en Lote <ArrowRight className="w-3.5 h-3.5 ml-1" />
                             </Btn>
                         </Link>
                     }
                 />
+
                 <Card className="p-4 space-y-4">
                     {/* Buscador */}
                     <div className="flex items-center gap-2">
                         <Search className="w-4 h-4 text-[var(--text-faint)]" />
                         <input
                             type="text"
-                            placeholder="Buscar por código o descripción…"
+                            placeholder="Buscar por código o descripción… (tu selección se conserva entre búsquedas)"
                             value={busqueda}
                             onChange={(e) => setBusqueda(e.target.value)}
                             onKeyDown={(e) => e.key === 'Enter' && cargar(busqueda)}
@@ -335,53 +645,129 @@ export default function PublicarDaiPage() {
                         </span>
                     </div>
 
-                    {/* Barra de preparación en lote */}
-                    <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60">
-                        <div className="flex flex-wrap items-center gap-3 text-xs">
-                            <span className="font-semibold flex items-center gap-1.5">
-                                <Layers className="w-4 h-4 text-[var(--accent)]" />
-                                Seleccionados: {seleccionados.size}
-                            </span>
-                            {proveedor === 'DAI Autopartes' && (
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-muted)]">
-                                    <input
-                                        type="checkbox"
-                                        checked={incluir360}
+                    {/* Barra de selección persistente y acción directa */}
+                    <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-3 text-xs">
+                                <span className="font-semibold flex items-center gap-1.5">
+                                    <Layers className="w-4 h-4 text-[var(--accent)]" />
+                                    Seleccionados: {totalSeleccionados}
+                                </span>
+
+                                <div className="inline-flex items-center gap-1.5">
+                                    <span className="text-[var(--text-muted)]">Cuenta MeLi:</span>
+                                    <select
+                                        value={accountId}
                                         disabled={lote.running}
-                                        onChange={(e) => setIncluir360(e.target.checked)}
-                                        className="rounded text-[var(--accent)]"
-                                    />
-                                    <span>Incluir 360 si está disponible</span>
-                                </label>
-                            )}
+                                        onChange={(e) => setAccountId(e.target.value)}
+                                        className="px-2 py-1 text-xs border border-[var(--border)] rounded bg-[var(--surface)] focus:ring-2 focus:ring-[var(--accent)]"
+                                    >
+                                        {accounts.map((a) => (
+                                            <option key={a.id} value={a.id}>{a.account_name}</option>
+                                        ))}
+                                    </select>
+                                </div>
+
+                                {proveedor === 'DAI Autopartes' && (
+                                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-muted)]">
+                                        <input
+                                            type="checkbox"
+                                            checked={incluir360}
+                                            disabled={lote.running}
+                                            onChange={(e) => setIncluir360(e.target.checked)}
+                                            className="rounded text-[var(--accent)]"
+                                        />
+                                        <span>Incluir 360</span>
+                                    </label>
+                                )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                                {lote.running ? (
+                                    <Btn size="sm" variant="ghost" onClick={() => { cancelRef.current = true; }}>
+                                        <Square className="w-3.5 h-3.5 mr-1 text-[var(--err)]" /> Detener
+                                    </Btn>
+                                ) : (
+                                    <>
+                                        <Btn
+                                            size="sm"
+                                            variant="ghost"
+                                            onClick={() => ejecutarLote('prepare')}
+                                            disabled={totalSeleccionados === 0 || loading}
+                                            title="Solo crea/actualiza las fichas en tu catálogo sin publicar en MeLi"
+                                        >
+                                            Solo preparar ({totalSeleccionados})
+                                        </Btn>
+                                        <Btn
+                                            size="sm"
+                                            onClick={() => ejecutarLote('publish')}
+                                            disabled={totalSeleccionados === 0 || loading || !accountId}
+                                            title="Prepara los que falten y los envía a publicar en la cuenta seleccionada"
+                                        >
+                                            <Send className="w-3.5 h-3.5 mr-1" />
+                                            Publicar en MeLi ({totalSeleccionados})
+                                        </Btn>
+                                    </>
+                                )}
+                            </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                            {lote.running ? (
-                                <Btn size="sm" variant="ghost" onClick={() => { cancelRef.current = true; }}>
-                                    <Square className="w-3.5 h-3.5 mr-1 text-[var(--err)]" /> Detener
-                                </Btn>
-                            ) : (
-                                <Btn size="sm" onClick={prepararLote} disabled={seleccionados.size === 0 || loading}>
-                                    Preparar seleccionados ({seleccionados.size})
-                                </Btn>
-                            )}
-                        </div>
+
+                        {totalSeleccionados > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border)]/60 text-xs">
+                                {listaSeleccionados.map((s) => (
+                                    <span
+                                        key={s.sku}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] font-mono"
+                                        title={s.descripcion}
+                                    >
+                                        {s.sku}
+                                        {s.articulo_id && <CheckCircle2 className="w-3 h-3 text-[var(--ok)]" />}
+                                        {!lote.running && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setSeleccionados((prev) => { const n = { ...prev }; delete n[s.sku]; return n; })}
+                                                className="text-[var(--text-faint)] hover:text-[var(--err)]"
+                                                title={`Quitar ${s.sku}`}
+                                            >
+                                                <X className="w-3 h-3" />
+                                            </button>
+                                        )}
+                                    </span>
+                                ))}
+                                {!lote.running && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSeleccionados({})}
+                                        className="text-[11px] text-[var(--text-faint)] hover:text-[var(--err)] underline ml-1"
+                                    >
+                                        Limpiar selección
+                                    </button>
+                                )}
+                            </div>
+                        )}
                     </div>
 
                     {(lote.running || lote.total > 0) && (
-                        <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-1.5 text-xs">
-                            <div className="flex items-center justify-between">
+                        <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-semibold">
                                     {lote.running
-                                        ? `Preparando SKU ${lote.actual || ''} (${lote.procesados}/${lote.total})…`
+                                        ? `${lote.mode === 'publish' ? 'Preparando y enviando' : 'Preparando'} SKU ${lote.actual || ''} (${lote.procesados}/${lote.total})…`
                                         : lote.cancelado
-                                            ? `Lote detenido por usuario (${lote.procesados}/${lote.total})`
+                                            ? `Proceso detenido por usuario (${lote.procesados}/${lote.total})`
                                             : `Lote completado (${lote.procesados}/${lote.total})`}
                                 </span>
-                                <span className="font-mono">
+                                <div className="flex items-center gap-2 font-mono">
                                     <span className="text-[var(--ok)]">{lote.exitosos} OK</span>
-                                    {lote.errores > 0 && <span className="text-[var(--err)] ml-2">{lote.errores} errores</span>}
-                                </span>
+                                    {lote.errores > 0 && <span className="text-[var(--err)]">{lote.errores} errores</span>}
+                                    {lote.encolados > 0 && <span className="text-blue-500">{lote.encolados} en cola MeLi</span>}
+                                    {!lote.running && lote.mode === 'prepare' && lote.readyArticuloIds.length > 0 && lote.encolados === 0 && (
+                                        <Btn size="sm" onClick={publicarPreparadosAhora} disabled={!accountId}>
+                                            <Send className="w-3 h-3 mr-1" />
+                                            Publicar estos {lote.readyArticuloIds.length} en MeLi →
+                                        </Btn>
+                                    )}
+                                </div>
                             </div>
                             <div className="w-full h-2 bg-[var(--bg)] rounded overflow-hidden">
                                 <div
@@ -392,6 +778,11 @@ export default function PublicarDaiPage() {
                         </div>
                     )}
 
+                    {publishMsg && (
+                        <div className="p-3 bg-[var(--ok)]/10 border border-[var(--ok)]/30 rounded-lg text-sm text-[var(--ok)] font-semibold flex items-center gap-1.5">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" /> {publishMsg}
+                        </div>
+                    )}
                     {error && <p className="text-sm text-[var(--err)]">{error}</p>}
 
                     <div className="overflow-x-auto border border-[var(--border)] rounded-lg">
@@ -404,7 +795,7 @@ export default function PublicarDaiPage() {
                                             checked={todosVisiblesSeleccionados}
                                             disabled={lote.running || filas.length === 0}
                                             onChange={toggleTodosVisibles}
-                                            title="Seleccionar todos los visibles"
+                                            title="Seleccionar todos los visibles de esta página"
                                             className="rounded text-[var(--accent)]"
                                         />
                                     </th>
@@ -413,7 +804,7 @@ export default function PublicarDaiPage() {
                                     <th className="px-3 py-2 text-xs uppercase">EAN</th>
                                     <th className="px-3 py-2 text-xs uppercase">SAT</th>
                                     <th className="px-3 py-2 text-xs uppercase">Costo</th>
-                                    <th className="px-3 py-2 text-xs uppercase">Ficha</th>
+                                    <th className="px-3 py-2 text-xs uppercase">Ficha / MeLi</th>
                                     <th className="px-3 py-2 text-xs uppercase text-right">Acción</th>
                                 </tr>
                             </thead>
@@ -426,7 +817,8 @@ export default function PublicarDaiPage() {
                                     filas.map((f) => {
                                         const r = resultado[f.sku_proveedor];
                                         const artId = artIdDe(f.sku_proveedor);
-                                        const checked = seleccionados.has(f.sku_proveedor);
+                                        const checked = Boolean(seleccionados[f.sku_proveedor]);
+                                        const pubIds = artId ? (publicados[artId] || []) : [];
                                         return (
                                             <tr key={f.sku_proveedor} className="hover:bg-[var(--bg)]/60">
                                                 <td className="px-3 py-2">
@@ -434,7 +826,7 @@ export default function PublicarDaiPage() {
                                                         type="checkbox"
                                                         checked={checked}
                                                         disabled={lote.running}
-                                                        onChange={() => toggleSku(f.sku_proveedor)}
+                                                        onChange={() => toggleFila(f)}
                                                         className="rounded text-[var(--accent)]"
                                                     />
                                                 </td>
@@ -448,13 +840,20 @@ export default function PublicarDaiPage() {
                                                 <td className="px-3 py-2 font-mono text-xs text-[var(--text-faint)]">{f.codigo_sat || '—'}</td>
                                                 <td className="px-3 py-2 font-mono">${Number(f.valor).toFixed(2)}</td>
                                                 <td className="px-3 py-2 whitespace-nowrap">
-                                                    {artId ? (
-                                                        <Link href={`/catalog/${artId}`} className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--ok)] hover:underline">
-                                                            <CheckCircle2 className="w-3.5 h-3.5" /> Generada <ExternalLink className="w-3 h-3" />
-                                                        </Link>
-                                                    ) : (
-                                                        <span className="text-[var(--text-faint)]">—</span>
-                                                    )}
+                                                    <div className="flex flex-col gap-0.5">
+                                                        {artId ? (
+                                                            <Link href={`/catalog/${artId}`} className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--ok)] hover:underline">
+                                                                <CheckCircle2 className="w-3.5 h-3.5" /> Generada <ExternalLink className="w-3 h-3" />
+                                                            </Link>
+                                                        ) : (
+                                                            <span className="text-[var(--text-faint)]">—</span>
+                                                        )}
+                                                        {pubIds.length > 0 && (
+                                                            <span className="inline-block px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-mono text-[10px] w-fit">
+                                                                {pubIds[0]}
+                                                            </span>
+                                                        )}
+                                                    </div>
                                                 </td>
                                                 <td className="px-3 py-2 text-right whitespace-nowrap">
                                                     <div className="flex items-center justify-end gap-1.5">
@@ -473,9 +872,20 @@ export default function PublicarDaiPage() {
                                                             )
                                                         )}
                                                         {artId ? (
-                                                            <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor} title="Regenerar la ficha desde la web del proveedor">
-                                                                Rehacer
-                                                            </Btn>
+                                                            <>
+                                                                <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor} title="Regenerar la ficha desde la web del proveedor">
+                                                                    Rehacer
+                                                                </Btn>
+                                                                <Btn
+                                                                    size="sm"
+                                                                    disabled={lote.running || !accountId}
+                                                                    loading={publicandoSku === f.sku_proveedor}
+                                                                    onClick={() => publicarUno(f.sku_proveedor, artId)}
+                                                                    title="Enviar este SKU a publicar en la cuenta MeLi seleccionada"
+                                                                >
+                                                                    <Send className="w-3 h-3 mr-1" /> Publicar
+                                                                </Btn>
+                                                            </>
                                                         ) : (
                                                             <Btn size="sm" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor}>
                                                                 Preparar
@@ -512,6 +922,66 @@ export default function PublicarDaiPage() {
                             </Btn>
                         </div>
                     </div>
+                </Card>
+
+                {/* Monitor directo de cola publish_item sin salir de esta pantalla */}
+                <Card className="p-4 space-y-3 mt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-3">
+                            <h3 className="text-sm font-semibold">Cola de publicación (últimas 24h)</h3>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
+                                <span className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-600">Pendientes: {queueCounts.pending}</span>
+                                <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-600">Procesando: {queueCounts.processing}</span>
+                                <span className="px-2 py-0.5 rounded bg-[var(--ok)]/10 text-[var(--ok)]">Completados: {queueCounts.completed}</span>
+                                <span className="px-2 py-0.5 rounded bg-[var(--err)]/10 text-[var(--err)]">Fallidos: {queueCounts.failed}</span>
+                            </div>
+                        </div>
+                        <Btn size="sm" variant="ghost" onClick={() => cargarCola()} loading={loadingQueue} disabled={!accountId}>
+                            <RefreshCw className="w-3.5 h-3.5 mr-1" /> Actualizar cola
+                        </Btn>
+                    </div>
+
+                    {queueJobs.length === 0 ? (
+                        <p className="text-xs text-[var(--text-faint)]">No hay jobs recientes en la cola `publish_item`.</p>
+                    ) : (
+                        <div className="overflow-x-auto border border-[var(--border)] rounded-lg">
+                            <table className="w-full text-left text-xs">
+                                <thead className="bg-[var(--bg)] text-[var(--text-muted)] border-b border-[var(--border)]">
+                                    <tr>
+                                        <th className="px-3 py-1.5 uppercase">Artículo / Fuente</th>
+                                        <th className="px-3 py-1.5 uppercase">Estado</th>
+                                        <th className="px-3 py-1.5 uppercase">Intentos</th>
+                                        <th className="px-3 py-1.5 uppercase">Detalle</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[var(--border)]">
+                                    {queueJobs.slice(0, 15).map((j) => (
+                                        <tr key={j.id}>
+                                            <td className="px-3 py-1.5 font-mono">{j.payload?.articulo_id || j.payload?.source_item_id || j.id.slice(0, 8)}</td>
+                                            <td className="px-3 py-1.5">
+                                                <span className={`px-1.5 py-0.5 rounded font-semibold ${
+                                                    j.status === 'completed' ? 'bg-[var(--ok)]/10 text-[var(--ok)]' :
+                                                    j.status === 'failed' ? 'bg-[var(--err)]/10 text-[var(--err)]' :
+                                                    j.status === 'processing' ? 'bg-blue-500/10 text-blue-600' :
+                                                    'bg-amber-500/10 text-amber-600'
+                                                }`}>
+                                                    {j.status}
+                                                </span>
+                                            </td>
+                                            <td className="px-3 py-1.5 font-mono">{j.attempts}</td>
+                                            <td className="px-3 py-1.5 max-w-md truncate text-[var(--text-muted)]">
+                                                {j.error_log ? (
+                                                    <span className="inline-flex items-center gap-1 text-[var(--err)]" title={j.error_log}>
+                                                        <AlertCircle className="w-3 h-3 shrink-0" /> {j.error_log}
+                                                    </span>
+                                                ) : j.processed_at ? new Date(j.processed_at).toLocaleString() : 'En espera'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
                 </Card>
             </Page>
         </div>
