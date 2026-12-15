@@ -752,29 +752,28 @@ export async function POST(req: NextRequest) {
         // -- 4. Calcular stock disponible --------------------------------------
         // Cantidad de piezas del paquete (también antes de paso 4 para dividir inventario físico).
         const effectivePackQty = Math.max(1, Number(cantidad_requerida ?? (body as any)?.pack_quantity ?? sourcePackQty ?? 1));
-        const isUuidStr = (v: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 
         // inventory_snapshot.sku almacena articulo_id (migración V27).
         // Si el proveedor tiene política de stock (fijo/proveedor), tiene prioridad.
         let stock = 0;
         let stockFailed = false;
         let stockOrigen = 'fisico';
-        const computeArticlePublishableStock = async (artId: string, qty: number): Promise<{ raw: number; packs: number; modo: string }> => {
-            if (isUuidStr(artId)) {
-                const { data: stockPol } = await supabaseAdmin.rpc('fn_stock_publicable', { p_articulo_id: artId });
-                if (stockPol && stockPol.modo && stockPol.stock != null) {
-                    const rawVal = Math.max(0, Number(stockPol.stock) || 0);
-                    const modo = String(stockPol.modo);
-                    const packs = (modo === 'fisico' || modo === 'proveedor') && qty > 1
-                        ? Math.floor(rawVal / qty)
-                        : rawVal;
-                    return { raw: rawVal, packs, modo };
-                }
+        let hasSupplierStockPolicy = false;
+        const computeArticlePublishableStock = async (artId: string, qty: number): Promise<{ raw: number; packs: number; modo: string; policyError?: string }> => {
+            const { data: stockPol, error: stockPolErr } = await supabaseAdmin.rpc('fn_stock_publicable', { p_articulo_id: artId });
+            const policyError = stockPolErr ? `${stockPolErr.code || 'rpc_error'}: ${stockPolErr.message}` : undefined;
+            if (!stockPolErr && stockPol && stockPol.modo && stockPol.stock != null) {
+                const rawVal = Math.max(0, Number(stockPol.stock) || 0);
+                const modo = String(stockPol.modo);
+                const packs = (modo === 'fisico' || modo === 'proveedor') && qty > 1
+                    ? Math.floor(rawVal / qty)
+                    : rawVal;
+                return { raw: rawVal, packs, modo };
             }
             const { SKU_Service } = await import('@gestor/shared/sku-service');
             const rawVal = Math.max(0, Number(await SKU_Service.calculateAvailableStock(artId)) || 0);
             const packs = qty > 1 ? Math.floor(rawVal / qty) : rawVal;
-            return { raw: rawVal, packs, modo: 'fisico' };
+            return { raw: rawVal, packs, modo: 'fisico', ...(policyError ? { policyError } : {}) };
         };
 
         if (resolvedArticuloId) {
@@ -785,6 +784,7 @@ export async function POST(req: NextRequest) {
                     );
                     stock = Math.min(...compResults.map((r) => r.packs));
                     stockOrigen = 'kit_min';
+                    hasSupplierStockPolicy = compResults.some((r) => r.modo === 'fijo' || r.modo === 'proveedor');
                     trace.paso_4_stock = {
                         pack_qty: effectivePackQty,
                         componentes_kit: sourceKitComponents.map((c, idx) => ({
@@ -793,15 +793,18 @@ export async function POST(req: NextRequest) {
                             raw: compResults[idx].raw,
                             packs: compResults[idx].packs,
                             modo: compResults[idx].modo,
+                            ...(compResults[idx].policyError ? { policy_error: compResults[idx].policyError } : {}),
                         })),
                     };
                 } else {
                     const stRes = await computeArticlePublishableStock(resolvedArticuloId, effectivePackQty);
                     stock = stRes.packs;
                     stockOrigen = stRes.modo;
+                    hasSupplierStockPolicy = stRes.modo === 'fijo' || stRes.modo === 'proveedor';
                     trace.paso_4_stock = {
                         raw_stock: stRes.raw,
                         pack_qty: effectivePackQty,
+                        ...(stRes.policyError ? { policy_error: stRes.policyError } : {}),
                     };
                 }
             } catch (stockErr: any) {
@@ -2265,7 +2268,7 @@ export async function POST(req: NextRequest) {
                 persistedIds.push(pubInserted.id);
                 if (resolvedArticuloId) {
                     const createdIsFulfillment = p.item?.raw?.shipping?.logistic_type === 'fulfillment';
-                    const shouldSyncStock = p.es_fuente_stock && !createdIsFulfillment && !createdNewCatalogArticle;
+                    const shouldSyncStock = p.es_fuente_stock && !createdIsFulfillment && !createdNewCatalogArticle && !hasSupplierStockPolicy;
                     const mapRows = (!createdNewCatalogArticle && sourceKitComponents.length > 1)
                         ? sourceKitComponents.map((c) => ({
                             publicacion_id:     pubInserted.id,
