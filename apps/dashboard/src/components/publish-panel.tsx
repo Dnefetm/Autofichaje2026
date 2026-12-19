@@ -147,6 +147,18 @@ function PublishStepper({ trace }: { trace: Record<string, any> }) {
             tone: 'neutral',
         },
         {
+            label: 'Stock / Preparación',
+            detail: (() => {
+                const st = trace?.paso_4_stock;
+                if (!st) return '—';
+                const qty = st.available_quantity ?? '—';
+                const orig = st.origen === 'fisico_bodega' ? 'bodega' : (st.origen || 'auto');
+                const dias = Number(st.dias_preparacion ?? 0);
+                return `${qty} u. (${orig}) · ${dias > 0 ? `${dias} días prep.` : 'inmediato (0 días)'}`;
+            })(),
+            tone: trace?.paso_4_stock?.stock_failed ? 'warn' : 'ok',
+        },
+        {
             label: 'Precio',
             detail: trace?.paso_9_titulo?.price_final != null
                 ? `${fmtMXN(trace.paso_9_titulo.price_final)} · ${trace.paso_9_titulo.price_source || '—'}`
@@ -240,7 +252,13 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     const [priceOverride, setPriceOverride] = useState<string>('');
     const [forceRuleId, setForceRuleId] = useState<string>('');
     const [pricingRules, setPricingRules] = useState<any[]>([]);
-    const [stockOverride, setStockOverride] = useState<string>('1');
+    const [stockOverride, setStockOverride] = useState<string>('');
+    const [autoStockInfo, setAutoStockInfo] = useState<{
+        stock: number;
+        modo: string;
+        bodega: number;
+        dias_preparacion: number;
+    } | null>(null);
     const [descriptionOverride, setDescriptionOverride] = useState<string>('');
     const [descriptionTouched, setDescriptionTouched] = useState(false);
     const [aiTitleCandidates, setAiTitleCandidates] = useState<string[]>([]);
@@ -256,6 +274,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     const [packQuantity, setPackQuantity] = useState<string>(sourcePublicacion?.cantidad_requerida ? String(sourcePublicacion.cantidad_requerida) : '1');
     const packQtyNum = Math.max(1, parseInt(packQuantity) || 1);
     const [manufacturingDays, setManufacturingDays] = useState<string>('');
+    const [manufacturingDaysTouched, setManufacturingDaysTouched] = useState(false);
     const [catalogResults, setCatalogResults] = useState<any[]>([]);
     const [catalogProductId, setCatalogProductId] = useState<string | null>(null);
     const [catalogListing, setCatalogListing] = useState(false);
@@ -402,6 +421,41 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
             })
             .catch(() => { /* silencioso */ });
     }, []);
+
+    // Pre-cargar stock y días de preparación sugeridos por el motor (bodega > 0 => stock real + 0 días;
+    // bodega = 0 => política del proveedor + dias_preparacion configurado).
+    useEffect(() => {
+        if (!articulo_id || !primaryAccount || sourcePublicacion) return;
+        let cancelled = false;
+        fetch('/api/publish/preflight', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                items: [{ articulo_id }],
+                marketplace_ids: [primaryAccount],
+                listing_type_id: listingType,
+            }),
+        })
+            .then(r => r.json())
+            .then(d => {
+                if (cancelled || !d?.ok || !Array.isArray(d.rows) || !d.rows[0]) return;
+                const row = d.rows[0];
+                if (row.error) return;
+                const dias = Number(row.dias_preparacion ?? 0);
+                setAutoStockInfo({
+                    stock: Number(row.stock_calculado ?? 0),
+                    modo: String(row.stock_modo || 'fisico'),
+                    bodega: Number(row.stock_bodega ?? 0),
+                    dias_preparacion: dias,
+                });
+                if (!manufacturingDaysTouched) {
+                    setManufacturingDays(dias > 0 ? String(dias) : '');
+                }
+            })
+            .catch(() => { /* silencioso */ });
+        return () => { cancelled = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [articulo_id, primaryAccount, sourcePublicacion]);
 
     // Pre-rellenar con datos de la vidriera origen (copia entre cuentas).
     // Precio, stock, tipo de publicación, categoría y envío quedan copiados y editables.
@@ -987,6 +1041,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                     free_shipping: freeShipping,
                     shipping_mode: shippingMode,
                     cantidad_requerida: packQtyNum,
+                    manufacturing_time_days: manufacturingDays !== '' ? Number(manufacturingDays) : null,
                     ...(effectiveForce ? { force_duplicate: true } : {}),
                     ...(priceOverride && Number(priceOverride) > 0 ? { price_override: Number(priceOverride) } : {}),
                     ...(stockOverride !== '' && Number(stockOverride) >= 0 ? { stock_override: Number(stockOverride) } : {}),
@@ -1031,6 +1086,10 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
             if (data?.trace?.paso_1_5_duplicado?.by_account) {
                 setAccountDupMap(prev => ({ ...prev, ...data.trace.paso_1_5_duplicado.by_account }));
             }
+            if (!manufacturingDaysTouched && data?.trace?.paso_4_stock?.dias_preparacion != null) {
+                const dias = Number(data.trace.paso_4_stock.dias_preparacion);
+                setManufacturingDays(dias > 0 ? String(dias) : '');
+            }
             setPreviewResult({ status: res.status, data });
             setStage('preview');
         } catch (e: any) {
@@ -1067,6 +1126,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                     free_shipping: freeShipping,
                     shipping_mode: shippingMode,
                     cantidad_requerida: packQtyNum,
+                    manufacturing_time_days: manufacturingDays !== '' ? Number(manufacturingDays) : null,
                     ...(priceOverride && Number(priceOverride) > 0 ? { price_override: Number(priceOverride) } : {}),
                     ...(stockOverride !== '' && Number(stockOverride) >= 0 ? { stock_override: Number(stockOverride) } : {}),
                     ...(createPaused ? { create_paused: true } : {}),
@@ -1098,6 +1158,10 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
             }
             if (data?.trace?.paso_1_5_duplicado?.by_account) {
                 setAccountDupMap(prev => ({ ...prev, ...data.trace.paso_1_5_duplicado.by_account }));
+            }
+            if (!manufacturingDaysTouched && data?.trace?.paso_4_stock?.dias_preparacion != null) {
+                const dias = Number(data.trace.paso_4_stock.dias_preparacion);
+                setManufacturingDays(dias > 0 ? String(dias) : '');
             }
             setPreviewResult({ status: res.status, data });
             setCategoryOverride(forcedCategoryId);
@@ -2064,10 +2128,18 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                                         min="0"
                                         value={stockOverride}
                                         onChange={e => setStockOverride(e.target.value)}
-                                        placeholder="1"
+                                        placeholder={
+                                            autoStockInfo
+                                                ? `Auto: ${autoStockInfo.stock} (${autoStockInfo.modo === 'fisico_bodega' ? 'bodega' : autoStockInfo.modo})`
+                                                : 'Auto (motor)'
+                                        }
                                         className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--accent)] bg-[var(--surface)] font-mono"
                                     />
-                                    <p className="text-[10px] text-[var(--text-faint)] mt-1">Stock que se verá publicado en MeLi. Si pones 0, se creará pausada con stock 0.</p>
+                                    <p className="text-[10px] text-[var(--text-faint)] mt-1">
+                                        {autoStockInfo
+                                            ? `Sugerido por motor: ${autoStockInfo.stock} u. (${autoStockInfo.modo === 'fisico_bodega' ? 'bodega física' : autoStockInfo.modo}) · Bodega: ${autoStockInfo.bodega} · Preparación: ${autoStockInfo.dias_preparacion === 0 ? 'inmediato (0 días)' : `${autoStockInfo.dias_preparacion} días`}. Vacío = usar automático; 0 = pausar.`
+                                            : 'Vacío = usar stock automático del motor (bodega o política). Si pones 0, se creará pausada con stock 0.'}
+                                    </p>
                                     <label className="mt-2 inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer">
                                         <input
                                             type="checkbox"
@@ -2724,17 +2796,29 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                                         </div>
                                         {/* Tiempo de elaboración */}
                                         <div>
-                                            <label className="text-[10px] font-bold uppercase text-[var(--text-faint)] tracking-wider block mb-1.5">Días de elaboración</label>
+                                            <label className="text-[10px] font-bold uppercase text-[var(--text-faint)] tracking-wider block mb-1.5">Días de preparación / elaboración</label>
                                             <input
                                                 type="number"
                                                 min="0"
                                                 max="60"
                                                 value={manufacturingDays}
-                                                onChange={e => setManufacturingDays(e.target.value)}
-                                                placeholder="0 = inmediato (no se envía el dato)"
+                                                onChange={e => {
+                                                    setManufacturingDaysTouched(true);
+                                                    setManufacturingDays(e.target.value);
+                                                }}
+                                                placeholder={
+                                                    autoStockInfo
+                                                        ? (autoStockInfo.dias_preparacion > 0
+                                                            ? `Auto: ${autoStockInfo.dias_preparacion} días`
+                                                            : '0 = inmediato (bodega)')
+                                                        : '0 = inmediato (no se envía el dato)'
+                                                }
                                                 className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--accent)] font-mono"
                                             />
-                                            <p className="text-[10px] text-[var(--text-faint)] mt-1">0 o vacío = envío inmediato (MeLi omite el tiempo). 1–60 = días de preparación.</p>
+                                            <p className="text-[10px] text-[var(--text-faint)] mt-1">
+                                                0 o vacío = envío inmediato (MeLi omite el tiempo). 1–60 = días de preparación.
+                                                {autoStockInfo ? ` Motor sugiere: ${autoStockInfo.dias_preparacion} día(s) (${autoStockInfo.modo === 'fisico_bodega' ? 'stock en bodega' : autoStockInfo.modo}).` : ''}
+                                            </p>
                                         </div>
                                         {/* Dimensiones del paquete */}
                                         <div>

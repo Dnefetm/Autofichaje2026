@@ -21,6 +21,8 @@ import {
     SlidersHorizontal,
 } from 'lucide-react';
 import Link from 'next/link';
+import { PublishPanel } from '@/components/publish-panel';
+import { resolvePublishableImageUrls } from '@/lib/image-utils';
 
 interface FilaDai {
     sku_proveedor: string;
@@ -95,10 +97,22 @@ interface PreflightRow {
     stock_bodega: number;
     stock_calculado: number;
     stock_modo: string;
+    dias_preparacion?: number;
+    duplicados_por_tienda?: Record<string, { level: 'free' | 'warning' | 'exact'; summary?: string; matches?: Array<{ external_item_id?: string }> }>;
+    tiene_duplicado_exacto?: boolean;
     costo_base: number | null;
     precio_sugerido: number | null;
     precios_por_tienda: Record<string, StorePriceBreakdown>;
     error?: string;
+}
+
+interface UnitPublishTarget {
+    articulo_id: string;
+    ficha_id?: string;
+    sku: string;
+    nombre: string;
+    codigo_universal?: string;
+    imagenes?: string[];
 }
 
 export default function PublicarDaiPage() {
@@ -121,6 +135,8 @@ export default function PublicarDaiPage() {
     const [listingType, setListingType] = useState<'gold_special' | 'gold_pro'>('gold_special');
     const [autoSearchCatalog, setAutoSearchCatalog] = useState(false);
     const [publishPaused, setPublishPaused] = useState(false);
+    const [warrantyTime, setWarrantyTime] = useState<'1 mes' | '3 meses' | '6 meses' | '12 meses' | 'Sin garantía'>('1 mes');
+    const [unitPublishTarget, setUnitPublishTarget] = useState<UnitPublishTarget | null>(null);
 
     const [loading, setLoading] = useState(false);
     const [preparando, setPreparando] = useState<string | null>(null);
@@ -152,6 +168,7 @@ export default function PublicarDaiPage() {
     const [preflightRows, setPreflightRows] = useState<PreflightRow[] | null>(null);
     const [editedPrices, setEditedPrices] = useState<Record<string, string>>({});
     const [editedStocks, setEditedStocks] = useState<Record<string, string>>({});
+    const [editedPrepDays, setEditedPrepDays] = useState<Record<string, string>>({});
     const [confirmingPublish, setConfirmingPublish] = useState(false);
     const [clearSelectionAfterConfirm, setClearSelectionAfterConfirm] = useState(true);
 
@@ -414,12 +431,15 @@ export default function PublicarDaiPage() {
             }
             const nextPrices: Record<string, string> = {};
             const nextStocks: Record<string, string> = {};
+            const nextPrepDays: Record<string, string> = {};
             for (const row of allRows) {
                 nextPrices[row.articulo_id] = row.precio_sugerido != null ? Number(row.precio_sugerido).toFixed(2) : '';
                 nextStocks[row.articulo_id] = '';
+                nextPrepDays[row.articulo_id] = '';
             }
             setEditedPrices(nextPrices);
             setEditedStocks(nextStocks);
+            setEditedPrepDays(nextPrepDays);
             setPreflightRows(allRows);
         } catch (e: any) {
             setError(e?.message || 'No se pudo cargar el pre-vuelo');
@@ -534,17 +554,47 @@ export default function PublicarDaiPage() {
         await cargarPreflightParaItems(finalList);
     }
 
+    async function abrirPublishPanelCompleto(targetArtId: string, sku: string, fallbackNombre?: string) {
+        const [{ data: art }, { data: ficha }] = await Promise.all([
+            supabase
+                .from('articulos')
+                .select('nombre, codigo_universal, url_imagen, imagenes')
+                .eq('articulo_id', targetArtId)
+                .maybeSingle(),
+            supabase
+                .from('fichas_tecnicas')
+                .select('id')
+                .eq('articulo_id', targetArtId)
+                .order('actualizado_el', { ascending: false })
+                .limit(1)
+                .maybeSingle(),
+        ]);
+
+        const rawImgs: Array<string | null | undefined> = [
+            art?.url_imagen,
+            ...(Array.isArray(art?.imagenes) ? art.imagenes : []),
+        ];
+        setUnitPublishTarget({
+            articulo_id: targetArtId,
+            ...(ficha?.id ? { ficha_id: String(ficha.id) } : {}),
+            sku,
+            nombre: art?.nombre || fallbackNombre || sku,
+            codigo_universal: art?.codigo_universal || undefined,
+            imagenes: resolvePublishableImageUrls(rawImgs),
+        });
+    }
+
     async function publicarUno(sku: string, existingCatId: string | null) {
         if (selectedAccounts.length === 0) {
             setError('Selecciona al menos una tienda de destino MeLi antes de publicar.');
             return;
         }
         setPublicandoSku(sku);
-        setClearSelectionAfterConfirm(false);
+        setError(null);
         try {
             let targetArtId = artIdDe(sku);
             if (!targetArtId) {
-                // Aunque exista en catálogo sin alias, preparar vincula alias, costo y ficha DAI antes del pre-vuelo
+                // Aunque exista en catálogo sin alias, preparar vincula alias, costo y ficha DAI antes de abrir PublishPanel
                 const prep = await prepararSkuInterno(sku);
                 setResultado((prev) => ({ ...prev, [sku]: prep.merged }));
                 if (prep.ok && prep.articulo_id) {
@@ -554,10 +604,10 @@ export default function PublicarDaiPage() {
                 }
             }
             if (!targetArtId) {
-                setError(`No se pudo preparar el SKU ${sku} para pre-vuelo.`);
+                setError(`No se pudo preparar el SKU ${sku} para publicar.`);
                 return;
             }
-            await cargarPreflightParaItems([{ articulo_id: targetArtId, sku }]);
+            await abrirPublishPanelCompleto(targetArtId, sku);
         } finally {
             setPublicandoSku(null);
         }
@@ -593,15 +643,25 @@ export default function PublicarDaiPage() {
                 const numStock = rawStock !== '' ? Number(rawStock) : NaN;
                 const hasStockOverride = rawStock !== '' && !isNaN(numStock) && numStock >= 0;
 
+                const rawPrep = (editedPrepDays[row.articulo_id] ?? '').trim();
+                const numPrep = rawPrep !== '' ? Number(rawPrep) : NaN;
+                const hasPrepOverride = rawPrep !== '' && !isNaN(numPrep) && numPrep >= 0 && numPrep <= 60;
+
+                const wType = warrantyTime === 'Sin garantía' ? 'Sin garantía' : 'Garantía del vendedor';
+                const wTime = warrantyTime === 'Sin garantía' ? null : warrantyTime;
+
                 for (const mktId of selectedAccounts) {
                     itemsToEnqueue.push({
                         articulo_id: row.articulo_id,
                         marketplace_id: mktId,
                         listing_type_id: listingType,
                         auto_search_catalog: autoSearchCatalog,
-                        publish_paused: publishPaused,
+                        create_paused: publishPaused,
+                        warranty_type: wType,
+                        ...(wTime ? { warranty_time: wTime } : {}),
                         ...(changedFromSuggested ? { price_override: Number(numPrice.toFixed(2)) } : {}),
                         ...(hasStockOverride ? { stock_override: Math.floor(numStock) } : {}),
+                        ...(hasPrepOverride ? { manufacturing_time_days: Math.round(numPrep) } : {}),
                     });
                 }
             }
@@ -1000,6 +1060,22 @@ export default function PublicarDaiPage() {
                                 </select>
                             </div>
 
+                            <div className="inline-flex items-center gap-1.5">
+                                <span className="text-[var(--text-muted)]">Garantía:</span>
+                                <select
+                                    value={warrantyTime}
+                                    disabled={lote.running}
+                                    onChange={(e) => setWarrantyTime(e.target.value as any)}
+                                    className="px-2 py-1 text-xs border border-[var(--border)] rounded bg-[var(--surface)]"
+                                >
+                                    <option value="1 mes">Vendedor · 1 mes</option>
+                                    <option value="3 meses">Vendedor · 3 meses</option>
+                                    <option value="6 meses">Vendedor · 6 meses</option>
+                                    <option value="12 meses">Vendedor · 12 meses</option>
+                                    <option value="Sin garantía">Sin garantía</option>
+                                </select>
+                            </div>
+
                             {proveedor === 'DAI Autopartes' && (
                                 <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-muted)]">
                                     <input
@@ -1095,6 +1171,7 @@ export default function PublicarDaiPage() {
                                         <strong>{preflightRows.filter((r) => !r.error).length * selectedAccounts.length} publicación(es)</strong> ·{' '}
                                         Tipo: <strong>{listingType === 'gold_pro' ? 'Premium MSI' : 'Clásica'}</strong> ·{' '}
                                         Estado: <strong>{publishPaused ? 'Pausada' : 'Activa'}</strong> ·{' '}
+                                        Garantía: <strong>{warrantyTime}</strong> ·{' '}
                                         Catálogo MeLi: <strong>{autoSearchCatalog ? 'Sí' : 'No'}</strong>
                                     </p>
                                 </div>
@@ -1113,10 +1190,11 @@ export default function PublicarDaiPage() {
                                     <thead className="bg-[var(--bg)] text-[var(--text-muted)] border-b border-[var(--border)]">
                                         <tr>
                                             <th className="px-3 py-2 uppercase">SKU / Producto</th>
-                                            <th className="px-3 py-2 uppercase">Listo</th>
+                                            <th className="px-3 py-2 uppercase">Listo / Duplicados</th>
                                             <th className="px-3 py-2 uppercase">Costo base</th>
                                             <th className="px-3 py-2 uppercase">Precio MeLi (editable)</th>
                                             <th className="px-3 py-2 uppercase">Stock a publicar</th>
+                                            <th className="px-3 py-2 uppercase">Preparación (días)</th>
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-[var(--border)]">
@@ -1124,10 +1202,24 @@ export default function PublicarDaiPage() {
                                             const firstBreakdown = selectedAccounts
                                                 .map((id) => ({ id, b: row.precios_por_tienda?.[id] }))
                                                 .filter((x) => x.b);
+                                            const modoLabel = row.stock_modo === 'fisico_bodega' ? 'bodega' : row.stock_modo;
+                                            const diasAuto = Number(row.dias_preparacion ?? 0);
                                             return (
                                                 <tr key={row.articulo_id} className="align-top">
                                                     <td className="px-3 py-2 max-w-xs">
-                                                        <div className="font-mono font-bold">{row.sku}</div>
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="font-mono font-bold">{row.sku}</span>
+                                                            {!row.error && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => abrirPublishPanelCompleto(row.articulo_id, row.sku, row.nombre)}
+                                                                    className="text-[10px] text-[var(--accent)] hover:underline font-medium"
+                                                                    title="Abrir editor completo (PublishPanel) para este artículo"
+                                                                >
+                                                                    Editor completo
+                                                                </button>
+                                                            )}
+                                                        </div>
                                                         <div className="text-[var(--text-muted)] line-clamp-2">{row.nombre}</div>
                                                         {row.category_id && (
                                                             <div className="text-[10px] text-[var(--text-faint)] mt-0.5">
@@ -1148,6 +1240,32 @@ export default function PublicarDaiPage() {
                                                                 {row.codigo_sat ? `SAT ${row.codigo_sat}` : 'Sin SAT'}
                                                             </span>
                                                         </div>
+                                                        {row.duplicados_por_tienda && (
+                                                            <div className="flex flex-wrap gap-1 text-[10px]">
+                                                                {selectedAccounts.map((mktId) => {
+                                                                    const d = row.duplicados_por_tienda?.[mktId];
+                                                                    if (!d) return null;
+                                                                    const extId = d.matches?.[0]?.external_item_id;
+                                                                    const tone =
+                                                                        d.level === 'exact'
+                                                                            ? 'bg-[var(--err)]/15 text-[var(--err)]'
+                                                                            : d.level === 'warning'
+                                                                                ? 'bg-amber-500/15 text-amber-600'
+                                                                                : 'bg-[var(--ok)]/10 text-[var(--ok)]';
+                                                                    const label =
+                                                                        d.level === 'exact'
+                                                                            ? `Duplicado${extId ? ` ${extId}` : ''}`
+                                                                            : d.level === 'warning'
+                                                                                ? `Aviso${extId ? ` ${extId}` : ''}`
+                                                                                : 'Libre';
+                                                                    return (
+                                                                        <span key={mktId} className={`px-1.5 py-0.5 rounded font-medium ${tone}`} title={d.summary || ''}>
+                                                                            {selectedAccounts.length > 1 ? `${mktShortName(mktId).slice(0, 6)}: ` : ''}{label}
+                                                                        </span>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
                                                     </td>
                                                     <td className="px-3 py-2 font-mono whitespace-nowrap">
                                                         {row.costo_base != null ? `$${Number(row.costo_base).toFixed(2)}` : '—'}
@@ -1181,14 +1299,30 @@ export default function PublicarDaiPage() {
                                                             type="number"
                                                             min="0"
                                                             step="1"
-                                                            placeholder={`Auto: ${row.stock_calculado} (${row.stock_modo})`}
+                                                            placeholder={`Auto: ${row.stock_calculado} (${modoLabel})`}
                                                             value={editedStocks[row.articulo_id] ?? ''}
                                                             disabled={confirmingPublish}
                                                             onChange={(e) => setEditedStocks((prev) => ({ ...prev, [row.articulo_id]: e.target.value }))}
                                                             className="w-36 px-2 py-1 border border-[var(--border)] rounded bg-[var(--bg)] font-mono"
                                                         />
                                                         <div className="text-[10px] text-[var(--text-faint)]">
-                                                            Política: <strong>{row.stock_calculado}</strong> ({row.stock_modo}) · Bodega: <strong>{row.stock_bodega}</strong>
+                                                            Auto: <strong>{row.stock_calculado}</strong> ({modoLabel}) · Bodega: <strong>{row.stock_bodega}</strong>
+                                                        </div>
+                                                    </td>
+                                                    <td className="px-3 py-2 space-y-1 whitespace-nowrap">
+                                                        <input
+                                                            type="number"
+                                                            min="0"
+                                                            max="60"
+                                                            step="1"
+                                                            placeholder={diasAuto > 0 ? `Auto: ${diasAuto} d.` : 'Auto: 0 (inm.)'}
+                                                            value={editedPrepDays[row.articulo_id] ?? ''}
+                                                            disabled={confirmingPublish}
+                                                            onChange={(e) => setEditedPrepDays((prev) => ({ ...prev, [row.articulo_id]: e.target.value }))}
+                                                            className="w-28 px-2 py-1 border border-[var(--border)] rounded bg-[var(--bg)] font-mono"
+                                                        />
+                                                        <div className="text-[10px] text-[var(--text-faint)]">
+                                                            {diasAuto > 0 ? `Política: ${diasAuto} días` : 'Inmediato (0 días)'}
                                                         </div>
                                                     </td>
                                                 </tr>
@@ -1200,7 +1334,7 @@ export default function PublicarDaiPage() {
 
                             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                 <span className="text-[11px] text-[var(--text-faint)]">
-                                    Si dejas el precio o el stock sin editar, cada tienda aplica automáticamente su regla/política vigente.
+                                    Vacío = aplica automáticamente precio, stock y días de preparación del motor (bodega → inmediato y pausa en 0 al agotarse).
                                 </span>
                                 <div className="flex items-center gap-2">
                                     <Btn size="sm" variant="ghost" onClick={() => setPreflightRows(null)} disabled={confirmingPublish}>
@@ -1507,6 +1641,44 @@ export default function PublicarDaiPage() {
                         </div>
                     )}
                 </Card>
+
+                {/* Modal: Editor completo real (<PublishPanel />) para publicar 1 SKU */}
+                {unitPublishTarget && (
+                    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 overflow-y-auto">
+                        <div className="w-full max-w-4xl bg-[var(--bg)] border border-[var(--border)] rounded-2xl shadow-2xl overflow-hidden my-6">
+                            <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)]">
+                                <div>
+                                    <h3 className="text-sm font-bold text-[var(--text)]">
+                                        Publicar SKU <span className="font-mono">{unitPublishTarget.sku}</span> — Editor completo
+                                    </h3>
+                                    <p className="text-xs text-[var(--text-muted)] truncate max-w-xl">
+                                        {unitPublishTarget.nombre}
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setUnitPublishTarget(null);
+                                        cargarCola(selectedAccounts, filas);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
+                                >
+                                    <X className="w-4 h-4" /> Cerrar
+                                </button>
+                            </div>
+                            <div className="p-4">
+                                <PublishPanel
+                                    modalMode
+                                    articulo_id={unitPublishTarget.articulo_id}
+                                    ficha_id={unitPublishTarget.ficha_id}
+                                    nombreArticulo={unitPublishTarget.nombre}
+                                    codigoUniversal={unitPublishTarget.codigo_universal}
+                                    imagenesBase={unitPublishTarget.imagenes}
+                                />
+                            </div>
+                        </div>
+                    </div>
+                )}
             </Page>
         </div>
     );

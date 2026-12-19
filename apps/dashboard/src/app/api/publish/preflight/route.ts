@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { resolvePublishableImageUrls } from '@/lib/image-utils';
+import { checkPublishDuplicates, normalizeGtins } from '@/lib/publish-duplicates';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
@@ -198,11 +199,21 @@ export async function POST(req: NextRequest) {
                 : 0;
             const stockBodega = bodegaByArtId.get(item.articulo_id) ?? 0;
 
-            // Consultar stock publicable y precio por cada tienda en paralelo
-            const [stockRes, priceResults] = await Promise.all([
+            // Consultar stock publicable, precio por cada tienda y semáforo anti-duplicados en paralelo
+            const gtinList = normalizeGtins(String(art.codigo_universal || '')).list;
+            const skuEfectivo = item.sku || art.modelo || item.articulo_id;
+            const [stockRes, dupMap, priceResults] = await Promise.all([
                 supabaseAdmin.rpc('fn_stock_publicable', {
                     p_articulo_id: item.articulo_id,
                     p_proveedor: item.proveedor || null,
+                }),
+                checkPublishDuplicates(supabaseAdmin, {
+                    marketplace_ids: marketplaceIds,
+                    articulo_id: item.articulo_id,
+                    seller_sku: skuEfectivo,
+                    gtins: gtinList,
+                    listing_type_id: listingType,
+                    cantidad_requerida: 1,
                 }),
                 Promise.all(
                     marketplaceIds.map(async (mktId) => {
@@ -245,11 +256,14 @@ export async function POST(req: NextRequest) {
 
             const stockPol = stockRes.data as any;
             let stockCalculado = stockBodega;
-            let stockModo = 'fisico';
+            let stockModo = stockBodega > 0 ? 'fisico_bodega' : 'fisico';
+            let diasPreparacion = 0;
             if (!stockRes.error && stockPol && stockPol.modo && stockPol.modo !== 'sin_politica') {
                 stockModo = String(stockPol.modo);
                 stockCalculado = stockPol.stock != null ? Number(stockPol.stock) : stockBodega;
+                diasPreparacion = Math.max(0, Math.min(60, Number(stockPol.dias_preparacion ?? 0) || 0));
             }
+            const tieneDuplicadoExacto = Object.values(dupMap || {}).some((d: any) => d?.level === 'exact');
 
             const preciosPorTienda: Record<string, StorePriceBreakdown> = {};
             let precioSugerido: number | null = null;
@@ -278,6 +292,9 @@ export async function POST(req: NextRequest) {
                 stock_bodega: stockBodega,
                 stock_calculado: stockCalculado,
                 stock_modo: stockModo,
+                dias_preparacion: diasPreparacion,
+                duplicados_por_tienda: dupMap,
+                tiene_duplicado_exacto: tieneDuplicadoExacto,
                 costo_base: costoBase,
                 precio_sugerido: precioSugerido,
                 precios_por_tienda: preciosPorTienda,

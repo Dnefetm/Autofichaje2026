@@ -29,12 +29,19 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ prov
 
     const stockFijo = Number(body?.stock_fijo);
     const fraccion = Number(body?.fraccion_maxima);
+    const diasPrepRaw = Number(body?.dias_preparacion);
+    const diasPrep = Number.isFinite(diasPrepRaw)
+        ? Math.max(0, Math.min(60, Math.round(diasPrepRaw)))
+        : 0;
+    const priorizarBodega = body?.priorizar_bodega !== false;
 
     const payload: Record<string, any> = {
         proveedor,
         modo,
         stock_fijo: modo === 'fijo' ? (Number.isFinite(stockFijo) && stockFijo >= 0 ? Math.round(stockFijo) : null) : null,
         fraccion_maxima: modo === 'proveedor' ? (Number.isFinite(fraccion) && fraccion > 0 && fraccion <= 1 ? fraccion : 0.2) : null,
+        priorizar_bodega: priorizarBodega,
+        dias_preparacion: (modo === 'fijo' || modo === 'proveedor') ? diasPrep : 0,
         activo: body?.activo !== false,
         actualizado_el: new Date().toISOString(),
     };

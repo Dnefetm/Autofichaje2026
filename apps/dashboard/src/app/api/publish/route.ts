@@ -179,6 +179,8 @@ export async function POST(req: NextRequest) {
             free_shipping = false as boolean,
             shipping_mode = 'me2' as string,
             manufacturing_time_days = null as number | null,
+            warranty_type = null as string | null,
+            warranty_time = null as string | null,
             catalog_product_id = null as string | null,
             catalog_listing = false as boolean,
             auto_search_catalog = false as boolean,
@@ -192,13 +194,14 @@ export async function POST(req: NextRequest) {
             manual_product = null as any,
             register_in_catalog = false as boolean,
             create_paused = false as boolean,
+            publish_paused = false as boolean,
             check_marketplace_ids = null as string[] | null,
             empty_gtin_reason = null as string | null,
             is_kit = false as boolean,
         } = body;
 
         let wantsZeroStock = stock_override != null && Number(stock_override) === 0;
-        let wantsPaused = Boolean(create_paused) || wantsZeroStock;
+        let wantsPaused = Boolean(create_paused || publish_paused) || wantsZeroStock;
 
         trace.input = {
             articulo_id: articulo_id ?? null,
@@ -722,26 +725,32 @@ export async function POST(req: NextRequest) {
         const effectivePackQty = Math.max(1, Number(cantidad_requerida ?? (body as any)?.pack_quantity ?? sourcePackQty ?? 1));
 
         // inventory_snapshot.sku almacena articulo_id (migración V27).
-        // Si el proveedor tiene política de stock (fijo/proveedor), tiene prioridad.
+        // Si hay stock en bodega y priorizar_bodega=true, gana bodega con 0 días y sync=true.
+        // Si no hay en bodega y el proveedor tiene política (fijo/proveedor), aplica política + dias_preparacion.
         let stock = 0;
         let stockFailed = false;
         let stockOrigen = 'fisico';
         let hasSupplierStockPolicy = false;
-        const computeArticlePublishableStock = async (artId: string, qty: number): Promise<{ raw: number; packs: number; modo: string; policyError?: string }> => {
+        let autoManufacturingDays = 0;
+        const computeArticlePublishableStock = async (
+            artId: string,
+            qty: number,
+        ): Promise<{ raw: number; packs: number; modo: string; diasPreparacion: number; policyError?: string }> => {
             const { data: stockPol, error: stockPolErr } = await supabaseAdmin.rpc('fn_stock_publicable', { p_articulo_id: artId });
             const policyError = stockPolErr ? `${stockPolErr.code || 'rpc_error'}: ${stockPolErr.message}` : undefined;
             if (!stockPolErr && stockPol && stockPol.modo && stockPol.stock != null) {
                 const rawVal = Math.max(0, Number(stockPol.stock) || 0);
                 const modo = String(stockPol.modo);
-                const packs = (modo === 'fisico' || modo === 'proveedor') && qty > 1
+                const diasPreparacion = Math.max(0, Math.min(60, Number(stockPol.dias_preparacion ?? 0) || 0));
+                const packs = (modo === 'fisico' || modo === 'fisico_bodega' || modo === 'proveedor') && qty > 1
                     ? Math.floor(rawVal / qty)
                     : rawVal;
-                return { raw: rawVal, packs, modo };
+                return { raw: rawVal, packs, modo, diasPreparacion };
             }
             const { SKU_Service } = await import('@gestor/shared/sku-service');
             const rawVal = Math.max(0, Number(await SKU_Service.calculateAvailableStock(artId)) || 0);
             const packs = qty > 1 ? Math.floor(rawVal / qty) : rawVal;
-            return { raw: rawVal, packs, modo: 'fisico', ...(policyError ? { policyError } : {}) };
+            return { raw: rawVal, packs, modo: 'fisico', diasPreparacion: 0, ...(policyError ? { policyError } : {}) };
         };
 
         if (resolvedArticuloId) {
@@ -753,6 +762,7 @@ export async function POST(req: NextRequest) {
                     stock = Math.min(...compResults.map((r) => r.packs));
                     stockOrigen = 'kit_min';
                     hasSupplierStockPolicy = compResults.some((r) => r.modo === 'fijo' || r.modo === 'proveedor');
+                    autoManufacturingDays = Math.max(0, ...compResults.map((r) => r.diasPreparacion));
                     trace.paso_4_stock = {
                         pack_qty: effectivePackQty,
                         componentes_kit: sourceKitComponents.map((c, idx) => ({
@@ -761,6 +771,7 @@ export async function POST(req: NextRequest) {
                             raw: compResults[idx].raw,
                             packs: compResults[idx].packs,
                             modo: compResults[idx].modo,
+                            dias_preparacion: compResults[idx].diasPreparacion,
                             ...(compResults[idx].policyError ? { policy_error: compResults[idx].policyError } : {}),
                         })),
                     };
@@ -769,6 +780,7 @@ export async function POST(req: NextRequest) {
                     stock = stRes.packs;
                     stockOrigen = stRes.modo;
                     hasSupplierStockPolicy = stRes.modo === 'fijo' || stRes.modo === 'proveedor';
+                    autoManufacturingDays = stRes.diasPreparacion;
                     trace.paso_4_stock = {
                         raw_stock: stRes.raw,
                         pack_qty: effectivePackQty,
@@ -791,7 +803,22 @@ export async function POST(req: NextRequest) {
                 stockOrigen = sourceData?.stock != null ? 'source_vidriera' : 'default_desde_cero';
             }
         }
-        trace.paso_4_stock = { ...trace.paso_4_stock, available_quantity: stock, stock_failed: stockFailed, origen: stockOrigen };
+        const effectiveManufacturingDays =
+            manufacturing_time_days != null && String(manufacturing_time_days).trim() !== ''
+                ? Math.max(0, Math.min(60, Math.round(Number(manufacturing_time_days) || 0)))
+                : autoManufacturingDays;
+        const manufacturingDaysOrigen =
+            manufacturing_time_days != null && String(manufacturing_time_days).trim() !== ''
+                ? 'manual_override'
+                : (autoManufacturingDays > 0 ? 'politica_stock' : 'inmediato');
+        trace.paso_4_stock = {
+            ...trace.paso_4_stock,
+            available_quantity: stock,
+            stock_failed: stockFailed,
+            origen: stockOrigen,
+            dias_preparacion: effectiveManufacturingDays,
+            dias_preparacion_origen: manufacturingDaysOrigen,
+        };
 
         // -- 5. Predecir o usar categoría --------------------------------------
         // Copia desde vidriera: heredar la categoría de la vidriera origen si no se indicó otra.
@@ -1791,13 +1818,13 @@ export async function POST(req: NextRequest) {
             // legacy exige condition; UP lo deriva del catálogo
             ...(isLegacy ? { condition: 'new' } : {}),
             sale_terms: [
-                { id: 'WARRANTY_TYPE', value_name: srcWarrantyType || 'Garantía del vendedor' },
-                { id: 'WARRANTY_TIME', value_name: srcWarrantyTime || '1 mes' },
-                // MANUFACTURING_TIME solo si hay días de elaboración (1-60). 0 = omitir.
-                ...(manufacturing_time_days != null
-                    && Number(manufacturing_time_days) >= 1
-                    && Number(manufacturing_time_days) <= 60
-                    ? [{ id: 'MANUFACTURING_TIME', value_name: `${Number(manufacturing_time_days)} días` }]
+                { id: 'WARRANTY_TYPE', value_name: warranty_type || srcWarrantyType || 'Garantía del vendedor' },
+                ...(warranty_type === 'Sin garantía'
+                    ? []
+                    : [{ id: 'WARRANTY_TIME', value_name: warranty_time || srcWarrantyTime || '1 mes' }]),
+                // MANUFACTURING_TIME solo si hay días de elaboración (1-60). 0 = omitir (disponibilidad inmediata).
+                ...(effectiveManufacturingDays >= 1 && effectiveManufacturingDays <= 60
+                    ? [{ id: 'MANUFACTURING_TIME', value_name: `${effectiveManufacturingDays} días` }]
                     : []),
             ],
             pictures: picturesField,
