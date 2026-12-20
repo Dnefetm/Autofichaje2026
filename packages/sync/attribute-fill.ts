@@ -118,3 +118,174 @@ export function fillOptionalFromData(
 
     return filled;
 }
+
+// ---------------------------------------------------------------------------
+// Resolución determinista de atributos requeridos (cascada estricta)
+// ---------------------------------------------------------------------------
+
+function normAttrText(s: unknown): string {
+    return String(s ?? '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+export interface AllowedAttrOption {
+    id: string;
+    name: string;
+    norm: string;
+}
+
+export function buildAllowedAttrOptions(values: any[] | undefined | null): AllowedAttrOption[] {
+    if (!Array.isArray(values)) return [];
+    return values
+        .filter((v: any) => v?.id != null && v?.name != null)
+        .map((v: any) => ({
+            id: String(v.id),
+            name: String(v.name),
+            norm: normAttrText(v.name),
+        }));
+}
+
+/**
+ * Nivel 1 universal: resuelve cualquier atributo requerido (no read_only) que
+ * tenga exactamente 1 opción oficial permitida (tags.fixed o value_type='list').
+ */
+export function resolveSingleValueRequiredAttrs(
+    requiredAttrs: any[],
+    existingIds: Set<string>,
+): Array<{ id: string; value_id: string; value_name: string }> {
+    const out: Array<{ id: string; value_id: string; value_name: string }> = [];
+    if (!Array.isArray(requiredAttrs)) return out;
+
+    for (const a of requiredAttrs) {
+        if (!a?.id || existingIds.has(a.id) || a.tags?.read_only) continue;
+        const isFixedOrList = a.tags?.fixed === true || a.value_type === 'list';
+        if (!isFixedOrList || !Array.isArray(a.values) || a.values.length !== 1) continue;
+        const only = a.values[0];
+        if (only?.id == null || !only?.name) continue;
+        out.push({
+            id: String(a.id),
+            value_id: String(only.id),
+            value_name: String(only.name),
+        });
+    }
+    return out;
+}
+
+/**
+ * Resolución determinista de VEHICLE_TYPE sin marcas ni compatibilidades:
+ *   1) values.length === 1 -> única opción oficial.
+ *   2) categoryPathIds / categoryPath oficial de MeLi (MLM).
+ *   3) Términos explícitos e inequívocos en nombre + descripcion (exactamente 1 tipo).
+ *   Si sigue ambiguo -> null (nunca usa vals[0] a ciegas; delega a IA / operario).
+ */
+export function resolveVehicleTypeDeterministic(
+    vtAttr: any,
+    ctx: {
+        categoryPathIds?: string[];
+        categoryPath?: string | null;
+        nombre?: string | null;
+        descripcion?: string | null;
+    },
+): { id: 'VEHICLE_TYPE'; value_id: string; value_name: string } | null {
+    if (!vtAttr || vtAttr.tags?.read_only) return null;
+    const vals = buildAllowedAttrOptions(vtAttr.values);
+    if (vals.length === 0) return null;
+
+    // Nivel 1: lista con 1 único valor oficial
+    if (vals.length === 1) {
+        return { id: 'VEHICLE_TYPE', value_id: vals[0].id, value_name: vals[0].name };
+    }
+
+    const pick = (re: RegExp): { id: 'VEHICLE_TYPE'; value_id: string; value_name: string } | null => {
+        const hit = vals.find((v) => re.test(v.norm));
+        return hit ? { id: 'VEHICLE_TYPE', value_id: hit.id, value_name: hit.name } : null;
+    };
+
+    // Nivel 2: ruta oficial de categorías MeLi (MLM)
+    const pathIds = new Set((ctx.categoryPathIds || []).map((id) => String(id).trim()));
+    const pathNorm = normAttrText(ctx.categoryPath);
+    if (pathIds.has('MLM1748') || pathIds.has('MLM5320')) {
+        const hit = pick(/carro|auto|camioneta/);
+        if (hit) return hit;
+    }
+    if (pathIds.has('MLM92474') || pathIds.has('MLM92153') || pathIds.has('MLM458209')) {
+        const hit = pick(/moto|cuatriciclo/);
+        if (hit) return hit;
+    }
+    if (pathIds.has('MLM419936') || pathIds.has('MLM438041')) {
+        const hit = pick(/\bpesad/) || pick(/\bcamion\b/);
+        if (hit) return hit;
+    }
+    if (pathIds.has('MLM422167') || pathIds.has('MLM456046')) {
+        const hit = pick(/nautic/);
+        if (hit) return hit;
+    }
+    if (/\bagro\b|\bagricola\b/.test(pathNorm)) {
+        const hit = pick(/agricol/);
+        if (hit) return hit;
+    }
+
+    // Nivel 3: términos explícitos en nombre + descripción (SIN marcas y SIN compatibilidades)
+    const textNorm = normAttrText([ctx.nombre, ctx.descripcion].filter(Boolean).join(' '));
+    if (!textNorm) return null;
+
+    const buckets: Array<{ re: RegExp; pickRe: RegExp }> = [
+        { re: /\b(?:motocicleta|cuatriciclo|cuatrimoto|scooter|motoneta)\b/, pickRe: /moto|cuatriciclo/ },
+        { re: /\b(?:tractocamion|linea\s+pesada|camion\s+pesado|autobus|tracto\s+camion)\b/, pickRe: /\bpesad|\bcamion\b/ },
+        { re: /\b(?:agricola|tractor)\b/, pickRe: /agricol/ },
+        { re: /\b(?:nautic[oa]|lancha|embarcacion)\b/, pickRe: /nautic/ },
+        { re: /\b(?:carro|camioneta|automovil|sedan|hatchback|pickup|minivan|suv)\b/, pickRe: /carro|auto|camioneta/ },
+    ];
+
+    const hits = buckets.filter((b) => b.re.test(textNorm));
+    // Solo decidir cuando existe exactamente 1 tipo inequívoco
+    if (hits.length === 1) {
+        return pick(hits[0].pickRe);
+    }
+
+    return null;
+}
+
+/**
+ * Valida y rescata un atributo de lista devuelto por la IA:
+ *  - value_id oficial válido -> lo devuelve con value_name oficial.
+ *  - value_name normalizado exacto -> rescata con su value_id oficial.
+ *  - substring único SOLO si tanto targetNorm como o.norm miden >= 4 caracteres.
+ */
+export function rescueAllowedAttrValue(
+    aiAttr: { id: string; value_id?: string; value_name?: string },
+    allowedObjs: AllowedAttrOption[],
+): { id: string; value_id: string; value_name: string } | null {
+    if (!Array.isArray(allowedObjs) || allowedObjs.length === 0) return null;
+
+    if (aiAttr.value_id != null && String(aiAttr.value_id).trim() !== '') {
+        const idStr = String(aiAttr.value_id).trim();
+        const byId = allowedObjs.find((o) => o.id === idStr);
+        if (byId) {
+            return { id: aiAttr.id, value_id: byId.id, value_name: byId.name };
+        }
+    }
+
+    const targetNorm = normAttrText(aiAttr.value_name);
+    if (!targetNorm) return null;
+
+    const exact = allowedObjs.find((o) => o.norm === targetNorm);
+    if (exact) {
+        return { id: aiAttr.id, value_id: exact.id, value_name: exact.name };
+    }
+
+    if (targetNorm.length >= 4) {
+        const subMatches = allowedObjs.filter(
+            (o) => o.norm.length >= 4 && (o.norm.includes(targetNorm) || targetNorm.includes(o.norm)),
+        );
+        if (subMatches.length === 1) {
+            return { id: aiAttr.id, value_id: subMatches[0].id, value_name: subMatches[0].name };
+        }
+    }
+
+    return null;
+}

@@ -27,7 +27,15 @@ import { supabaseAdmin } from '@/lib/supabase';
 import { MeliAdapter } from '@gestor/adapters/meli';
 import { sanitizeDaiAplicaciones } from '@gestor/adapters/meli-compat-sanitizer';
 import { resolvePublicationAI } from '@gestor/sync/meli-ai-helper';
-import { filterOptionalAttrs, fillOptionalFromData } from '@gestor/sync/attribute-fill';
+import {
+    filterOptionalAttrs,
+    fillOptionalFromData,
+    buildAllowedAttrOptions,
+    resolveSingleValueRequiredAttrs,
+    resolveVehicleTypeDeterministic,
+    rescueAllowedAttrValue,
+    type AllowedAttrOption,
+} from '@gestor/sync/attribute-fill';
 import { registrarAuditoria } from '@/lib/auditoria';
 import { checkPublishDuplicates, normalizeGtins, extractGtinCaps, checkConditionalGtinRequirement, mergeConditionalGtinCaps } from '@/lib/publish-duplicates';
 import { extractFiscalFromMeliAttributes, FISCAL_ATTR_IDS, IVA_VALUE_IDS, IEPS_VALUE_IDS, isValidSatKey } from '@/lib/meli-fiscal';
@@ -1497,45 +1505,26 @@ export async function POST(req: NextRequest) {
         };
 
 
-        // Mapeo determinista de VEHICLE_TYPE ANTES del AI (evita 422 cuando GPT omite o inventa value_id)
-        if (!attributes.some((a) => a.id === 'VEHICLE_TYPE')) {
+        // Nivel 1 universal: resolver atributos requeridos (no read_only) con 1 única opción oficial
+        const existingPreAiIds = new Set(attributes.map((a) => a.id));
+        const singleValueAttrs = resolveSingleValueRequiredAttrs(effectiveRequiredAttrs, existingPreAiIds);
+        for (const sva of singleValueAttrs) {
+            attributes.push(sva);
+            existingPreAiIds.add(sva.id);
+        }
+
+        // Nivel 2-3 determinista para VEHICLE_TYPE multi-valor: category_path_ids -> términos inequívocos (SIN marcas ni compatibilidades)
+        if (!existingPreAiIds.has('VEHICLE_TYPE')) {
             const vtAttr = effectiveRequiredAttrs.find((a: any) => a.id === 'VEHICLE_TYPE');
-            if (vtAttr && Array.isArray(vtAttr.values) && vtAttr.values.length > 0) {
-                const normText = (s: any) =>
-                    String(s ?? '')
-                        .normalize('NFD')
-                        .replace(/[\u0300-\u036f]/g, '')
-                        .toLowerCase()
-                        .replace(/\s+/g, ' ')
-                        .trim();
-                const hasCarCompats =
-                    Array.isArray(resolved.atributos_especificos?.compatibilidades) &&
-                    resolved.atributos_especificos.compatibilidades.length > 0;
-                const haystack = normText(
-                    [resolved.nombre, resolved.descripcion, category_path, resolved.categoria].filter(Boolean).join(' '),
-                );
-                const mentionsCar = /\b(?:auto|carro|camioneta|vehiculo)\b/.test(haystack);
-                const mentionsMoto = /\b(?:moto|motocicleta|cuatriciclo|atv|scooter)\b/.test(haystack);
-                const mentionsHeavy = /\b(?:tractocami|trailer|linea\s+pesada|camion\s+pesado|autobus|bus)\b/.test(haystack);
-                const vals = vtAttr.values.map((v: any) => ({
-                    id: String(v.id),
-                    name: String(v.name),
-                    norm: normText(v.name),
-                }));
-                let chosen: { id: string; name: string; norm: string } | undefined;
-                if (mentionsMoto && !mentionsCar && !hasCarCompats) {
-                    chosen = vals.find((v: any) => /moto|cuatriciclo/.test(v.norm));
-                } else if (mentionsHeavy && !hasCarCompats) {
-                    chosen = vals.find((v: any) => /pesad|camion/.test(v.norm));
-                } else {
-                    chosen = vals.find((v: any) => /carro|auto|camioneta/.test(v.norm));
-                }
-                if (!chosen && isAutomotiveCategory) {
-                    chosen = vals[0];
-                }
-                if (chosen) {
-                    attributes.push({ id: 'VEHICLE_TYPE', value_id: chosen.id, value_name: chosen.name });
-                }
+            const resolvedVt = resolveVehicleTypeDeterministic(vtAttr, {
+                categoryPathIds: category_path_ids,
+                categoryPath: category_path,
+                nombre: resolved.nombre,
+                descripcion: resolved.descripcion,
+            });
+            if (resolvedVt) {
+                attributes.push(resolvedVt);
+                existingPreAiIds.add('VEHICLE_TYPE');
             }
         }
 
@@ -1580,27 +1569,11 @@ export async function POST(req: NextRequest) {
             aiResult.family_name = truncarTitulo(limpiarTitulo(aiResult.family_name), 60);
         }
 
-        // Construir mapa de valores permitidos por atributo para validación y rescate posterior
-        const normAttrVal = (s: any) =>
-            String(s ?? '')
-                .normalize('NFD')
-                .replace(/[\u0300-\u036f]/g, '')
-                .toLowerCase()
-                .replace(/\s+/g, ' ')
-                .trim();
-        const allowedValuesByAttr: Map<string, Set<string>> = new Map();
-        const allowedValueObjsByAttr: Map<string, Array<{ id: string; name: string; norm: string }>> = new Map();
+        // Construir mapa de valores permitidos por atributo para validación y rescate endurecido (>= 4 chars en substring)
+        const allowedValueObjsByAttr: Map<string, AllowedAttrOption[]> = new Map();
         for (const attr of effectiveRequiredAttrs) {
             if (attr.values?.length > 0) {
-                allowedValuesByAttr.set(attr.id, new Set(attr.values.map((v: any) => String(v.id))));
-                allowedValueObjsByAttr.set(
-                    attr.id,
-                    attr.values.map((v: any) => ({
-                        id: String(v.id),
-                        name: String(v.name),
-                        norm: normAttrVal(v.name),
-                    })),
-                );
+                allowedValueObjsByAttr.set(attr.id, buildAllowedAttrOptions(attr.values));
             }
         }
 
@@ -1608,35 +1581,11 @@ export async function POST(req: NextRequest) {
         const validatedAIAttrs: typeof aiResult.attributes = [];
         const invalidAIAttrs: Array<{ id: string; value_id?: string; reason: string }> = [];
         for (const aiAttr of aiResult.attributes) {
-            if (allowedValuesByAttr.has(aiAttr.id)) {
-                const allowedIds = allowedValuesByAttr.get(aiAttr.id)!;
-                const allowedObjs = allowedValueObjsByAttr.get(aiAttr.id) || [];
-                if (aiAttr.value_id && allowedIds.has(String(aiAttr.value_id))) {
-                    const official = allowedObjs.find((o) => o.id === String(aiAttr.value_id));
-                    validatedAIAttrs.push({
-                        ...aiAttr,
-                        value_id: String(aiAttr.value_id),
-                        value_name: official?.name || aiAttr.value_name,
-                    });
+            if (allowedValueObjsByAttr.has(aiAttr.id)) {
+                const rescued = rescueAllowedAttrValue(aiAttr, allowedValueObjsByAttr.get(aiAttr.id)!);
+                if (rescued) {
+                    validatedAIAttrs.push(rescued);
                     continue;
-                }
-                const targetNorm = normAttrVal(aiAttr.value_name);
-                if (targetNorm) {
-                    let rescued = allowedObjs.find((o) => o.norm === targetNorm);
-                    if (!rescued) {
-                        const subMatches = allowedObjs.filter(
-                            (o) => o.norm.includes(targetNorm) || targetNorm.includes(o.norm),
-                        );
-                        if (subMatches.length === 1) rescued = subMatches[0];
-                    }
-                    if (rescued) {
-                        validatedAIAttrs.push({
-                            id: aiAttr.id,
-                            value_id: rescued.id,
-                            value_name: rescued.name,
-                        });
-                        continue;
-                    }
                 }
                 invalidAIAttrs.push({
                     ...aiAttr,
