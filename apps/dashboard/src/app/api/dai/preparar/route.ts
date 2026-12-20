@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { extraerProductoDai, limpiarEan } from '@/lib/dai-extractor';
 import { construirTituloDai, construirDescripcionDai } from '@/lib/dai-descripcion';
+import { detectYearRangeDiscrepancy } from '@gestor/adapters/meli-compat-sanitizer';
 import { registrarWebAdapters, obtenerWebAdapter } from '@/lib/web';
 
 export const dynamic = 'force-dynamic';
@@ -209,6 +210,11 @@ export async function POST(req: NextRequest) {
         aliasErr = insErr;
     }
 
+    const discrepanciaAnios =
+        esDai && Array.isArray(producto?.aplicaciones) && producto.aplicaciones.length > 0
+            ? detectYearRangeDiscrepancy(fila.descripcion, producto.aplicaciones)
+            : null;
+
     return NextResponse.json({
         ok: true,
         articulo_id: articuloId,
@@ -219,6 +225,7 @@ export async function POST(req: NextRequest) {
         imagen: urlImagen,
         w360: esDai ? (producto?.w360 || null) : null,
         aplicaciones: esDai ? (producto?.aplicaciones || []) : [],
+        discrepancia_anios: discrepanciaAnios,
         alias_error: aliasErr?.message || null,
     });
 }

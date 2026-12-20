@@ -25,7 +25,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { MeliAdapter } from '@gestor/adapters/meli';
-import { sanitizeDaiAplicaciones } from '@gestor/adapters/meli-compat-sanitizer';
+import { sanitizeDaiAplicaciones, detectYearRangeDiscrepancy } from '@gestor/adapters/meli-compat-sanitizer';
 import { resolvePublicationAI } from '@gestor/sync/meli-ai-helper';
 import {
     filterOptionalAttrs,
@@ -2036,9 +2036,13 @@ export async function POST(req: NextRequest) {
                 const { valid: previewValid, discarded: previewDiscarded } = sanitizeDaiAplicaciones(
                     resolved.atributos_especificos.compatibilidades,
                 );
+                const discrepancia_anios =
+                    detectYearRangeDiscrepancy(isLegacy ? titleLegacy : familyNameFinal, previewValid) ||
+                    detectYearRangeDiscrepancy(resolved.nombre, previewValid);
                 trace.paso_12_5_compatibilidades_preview = {
                     total_raw: resolved.atributos_especificos.compatibilidades.length,
                     descartadas: previewDiscarded.length,
+                    discrepancia_anios,
                     aplicaciones: previewValid.map((v) => ({
                         marca: v.rawBrand,
                         modelo: v.rawModel,

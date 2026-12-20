@@ -2794,6 +2794,38 @@ export function PublishPanel({
                                                 )}
                                             </div>
                                         )}
+                                        {/* Aviso de discrepancia de años + preview específico de compatibilidades */}
+                                        {t?.paso_12_5_compatibilidades_preview?.discrepancia_anios && (
+                                            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/40 text-xs text-amber-600 flex items-start gap-2">
+                                                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                                                <div>
+                                                    <div className="font-bold">Discrepancia de años detectada</div>
+                                                    <div>{t.paso_12_5_compatibilidades_preview.discrepancia_anios.mensaje}</div>
+                                                </div>
+                                            </div>
+                                        )}
+                                        {Array.isArray(t?.paso_12_5_compatibilidades_preview?.aplicaciones) && t.paso_12_5_compatibilidades_preview.aplicaciones.length > 0 && (
+                                            <div className="p-2.5 rounded-lg bg-[var(--surface-2)]/60 border border-[var(--border)] text-xs space-y-1.5">
+                                                <div className="font-bold text-[10px] uppercase tracking-wider text-[var(--text-faint)]">
+                                                    Compatibilidades específicas a enviar ({t.paso_12_5_compatibilidades_preview.aplicaciones.length})
+                                                </div>
+                                                <div className="flex flex-wrap gap-1.5">
+                                                    {t.paso_12_5_compatibilidades_preview.aplicaciones.slice(0, 6).map((ap: any, idx: number) => {
+                                                        const details = [ap.motor, ap.carroceria, ap.puertas ? `${ap.puertas} ptas` : null, ap.transmision === 'automatic' ? 'Aut.' : ap.transmision === 'manual' ? 'Std.' : null, ap.traccion].filter(Boolean).join(' · ');
+                                                        return (
+                                                            <span key={idx} className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] font-mono text-[10px]" title={ap.nota || ''}>
+                                                                {ap.marca} {ap.modelo} {ap.anios}{details ? ` · ${details}` : ''}
+                                                            </span>
+                                                        );
+                                                    })}
+                                                    {t.paso_12_5_compatibilidades_preview.aplicaciones.length > 6 && (
+                                                        <span className="px-2 py-0.5 text-[10px] text-[var(--text-faint)]">
+                                                            +{t.paso_12_5_compatibilidades_preview.aplicaciones.length - 6} más
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        )}
                                         {/* Título (legacy: title completo; UP: family_name) */}
                                         {(() => {
                                             const titleVal = familyNameOverride !== '' ? familyNameOverride : (t?.paso_8_ai?.family_name || t?.paso_9_titulo?.title_legacy || '');

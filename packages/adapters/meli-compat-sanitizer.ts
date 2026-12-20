@@ -578,3 +578,106 @@ export function sanitizeDaiAplicaciones(aplicaciones: any[]): SanitizeResult {
 
     return { valid, discarded };
 }
+
+// ---------------------------------------------------------------------------
+// Detector de discrepancias de rango de años (título/lista vs web fabricante)
+// ---------------------------------------------------------------------------
+
+export interface YearDiscrepancy {
+    texto_rango: string;
+    compat_rango: string;
+    texto_raw: string;
+    mensaje: string;
+}
+
+function expandTwoDigitYear(yy: number): number {
+    return yy < 35 ? 2000 + yy : 1900 + yy;
+}
+
+const NON_YEAR_UNIT_RE = /^\s*(?:mm|cm|m|km|kg|gr?|ml|lts?|l|pulg|in|ft|oz|lb|psi|bar|v|w|a|hp|cc|rpm|pzas?|pz|piezas?|puertas?|ptas?|cil|vel|%|°|"|'')\b/i;
+
+/**
+ * Extrae el rango de años vehicular desde un título o descripción comercial.
+ * Soporta `2006-2011`, `2004 a 2010`, `2011-13`, `04-10`, `06-11`, `94-00`.
+ * Evita falsos positivos con OEMs (`50820-SNB-05`), viscosidades (`10W-40`) o medidas (`10-12 mm`).
+ */
+export function extractYearRangeFromText(
+    rawText: string | null | undefined,
+): { min: number; max: number; raw: string } | null {
+    const text = String(rawText ?? '');
+    if (!text) return null;
+
+    // 1) Rangos con año inicial de 4 dígitos: 2006-2011, 2004 a 2010, 2011-13
+    const re4 = /(?<![A-Za-z0-9-])((?:19|20)\d{2})\s*(?:[-–—/]|(?:\s+a\s+))\s*((?:(?:19|20)\d{2})|\d{2})(?![A-Za-z0-9-])/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re4.exec(text)) !== null) {
+        const after = text.slice(m.index + m[0].length);
+        if (NON_YEAR_UNIT_RE.test(after)) continue;
+        const y1 = parseInt(m[1], 10);
+        const y2Raw = m[2];
+        const y2 = y2Raw.length === 2 ? Math.floor(y1 / 100) * 100 + parseInt(y2Raw, 10) : parseInt(y2Raw, 10);
+        if (y1 >= 1950 && y2 >= y1 && y2 <= 2035 && y2 - y1 <= 35) {
+            return { min: y1, max: y2, raw: m[0].trim() };
+        }
+    }
+
+    // 2) Rangos con 2 dígitos: 04-10, 06-11, 94-00
+    const re2 = /(?<![A-Za-z0-9-])(\d{2})\s*[-–—]\s*(\d{2})(?![A-Za-z0-9-])/g;
+    while ((m = re2.exec(text)) !== null) {
+        const after = text.slice(m.index + m[0].length);
+        if (NON_YEAR_UNIT_RE.test(after)) continue;
+        const y1 = expandTwoDigitYear(parseInt(m[1], 10));
+        const y2 = expandTwoDigitYear(parseInt(m[2], 10));
+        if (y1 >= 1950 && y2 >= y1 && y2 <= 2035 && y2 - y1 <= 35) {
+            return { min: y1, max: y2, raw: m[0].trim() };
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Compara el rango de años presente en un texto (título, catálogo o lista de precios)
+ * contra el rango real de las compatibilidades técnicas del fabricante.
+ */
+export function detectYearRangeDiscrepancy(
+    text: string | null | undefined,
+    sanitizedOrRawApps: SanitizedAplicacion[] | any[],
+): YearDiscrepancy | null {
+    const parsed = extractYearRangeFromText(text);
+    if (!parsed || !Array.isArray(sanitizedOrRawApps) || sanitizedOrRawApps.length === 0) {
+        return null;
+    }
+
+    const years: number[] = [];
+    const first = sanitizedOrRawApps[0];
+    if (first && Array.isArray(first.years)) {
+        for (const app of sanitizedOrRawApps as SanitizedAplicacion[]) {
+            if (Array.isArray(app.years)) {
+                for (const y of app.years) {
+                    if (typeof y === 'number' && y >= 1950 && y <= 2035) years.push(y);
+                }
+            }
+        }
+    } else {
+        const { valid } = sanitizeDaiAplicaciones(sanitizedOrRawApps);
+        for (const app of valid) {
+            for (const y of app.years) years.push(y);
+        }
+    }
+
+    if (years.length === 0) return null;
+    const cMin = Math.min(...years);
+    const cMax = Math.max(...years);
+
+    if (parsed.min === cMin && parsed.max === cMax) return null;
+
+    const textoRango = `${parsed.min}-${parsed.max}`;
+    const compatRango = `${cMin}-${cMax}`;
+    return {
+        texto_rango: textoRango,
+        compat_rango: compatRango,
+        texto_raw: parsed.raw,
+        mensaje: `Discrepancia de años: el título/catálogo indica ${textoRango} (${parsed.raw}), pero el catálogo técnico del fabricante indica ${compatRango}.`,
+    };
+}
