@@ -201,31 +201,38 @@ export function resolveVehicleTypeDeterministic(
     }
 
     const pick = (re: RegExp): { id: 'VEHICLE_TYPE'; value_id: string; value_name: string } | null => {
-        const hit = vals.find((v) => re.test(v.norm));
-        return hit ? { id: 'VEHICLE_TYPE', value_id: hit.id, value_name: hit.name } : null;
+        const matches = vals.filter((v) => re.test(v.norm));
+        return matches.length === 1
+            ? { id: 'VEHICLE_TYPE', value_id: matches[0].id, value_name: matches[0].name }
+            : null;
     };
 
-    // Nivel 2: ruta oficial de categorías MeLi (MLM)
+    // Nivel 2: ruta oficial de categorías MeLi (MLM) — IDs conocidos o texto normalizado del path (solo si es inequívoco)
     const pathIds = new Set((ctx.categoryPathIds || []).map((id) => String(id).trim()));
     const pathNorm = normAttrText(ctx.categoryPath);
-    if (pathIds.has('MLM1748') || pathIds.has('MLM5320')) {
-        const hit = pick(/carro|auto|camioneta/);
-        if (hit) return hit;
+    const pathMatches: RegExp[] = [];
+    if (pathIds.has('MLM1748') || pathIds.has('MLM5320') || /\bautos?\s+y\s+camionetas?\b/.test(pathNorm)) {
+        pathMatches.push(/carro|auto|camioneta/);
     }
-    if (pathIds.has('MLM92474') || pathIds.has('MLM92153') || pathIds.has('MLM458209')) {
-        const hit = pick(/moto|cuatriciclo/);
-        if (hit) return hit;
+    if (
+        pathIds.has('MLM92474') ||
+        pathIds.has('MLM92153') ||
+        pathIds.has('MLM458209') ||
+        /\b(?:motos?|cuatrimotos?|motocicletas?)\b/.test(pathNorm)
+    ) {
+        pathMatches.push(/moto|cuatriciclo/);
     }
-    if (pathIds.has('MLM419936') || pathIds.has('MLM438041')) {
-        const hit = pick(/\bpesad/) || pick(/\bcamion\b/);
-        if (hit) return hit;
+    if (pathIds.has('MLM419936') || pathIds.has('MLM438041') || /\blinea\s+pesada\b/.test(pathNorm)) {
+        pathMatches.push(/\bpesad[ao]s?\b|\bcamion\b/);
     }
-    if (pathIds.has('MLM422167') || pathIds.has('MLM456046')) {
-        const hit = pick(/nautic/);
-        if (hit) return hit;
+    if (pathIds.has('MLM422167') || pathIds.has('MLM456046') || /\bnautic[ao]s?\b/.test(pathNorm)) {
+        pathMatches.push(/nautic/);
     }
-    if (/\bagro\b|\bagricola\b/.test(pathNorm)) {
-        const hit = pick(/agricol/);
+    if (/\bagro\b|\bagricol[ao]s?\b/.test(pathNorm)) {
+        pathMatches.push(/agricol/);
+    }
+    if (pathMatches.length === 1) {
+        const hit = pick(pathMatches[0]);
         if (hit) return hit;
     }
 
@@ -235,7 +242,7 @@ export function resolveVehicleTypeDeterministic(
 
     const buckets: Array<{ re: RegExp; pickRe: RegExp }> = [
         { re: /\b(?:motocicleta|cuatriciclo|cuatrimoto|scooter|motoneta)\b/, pickRe: /moto|cuatriciclo/ },
-        { re: /\b(?:tractocamion|linea\s+pesada|camion\s+pesado|autobus|tracto\s+camion)\b/, pickRe: /\bpesad|\bcamion\b/ },
+        { re: /\b(?:tractocamion|linea\s+pesada|camion\s+pesado|autobus|tracto\s+camion)\b/, pickRe: /\bpesad[ao]s?\b|\bcamion\b/ },
         { re: /\b(?:agricola|tractor)\b/, pickRe: /agricol/ },
         { re: /\b(?:nautic[oa]|lancha|embarcacion)\b/, pickRe: /nautic/ },
         { re: /\b(?:carro|camioneta|automovil|sedan|hatchback|pickup|minivan|suv)\b/, pickRe: /carro|auto|camioneta/ },
