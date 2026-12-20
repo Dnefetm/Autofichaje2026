@@ -67,6 +67,15 @@ export interface SourcePublicacion {
     initialFiscal?: Partial<MeliFiscalAttributes> | null;
 }
 
+export interface PublishResultItem {
+    account_name: string;
+    status: number;
+    ok: boolean;
+    item_id?: string | null;
+    permalink?: string | null;
+    error?: string | null;
+}
+
 interface PublishPanelProps {
     articulo_id?: string;
     nombreArticulo?: string;
@@ -82,6 +91,20 @@ interface PublishPanelProps {
     sourcePublicacion?: SourcePublicacion;
     /** Modo standalone: publicar desde 0 sin artículo del catálogo maestro */
     standaloneMode?: boolean;
+    /** Cuentas MeLi preseleccionadas desde el flujo padre (se filtran contra cuentas activas al cargar) */
+    initialSelectedAccounts?: string[];
+    /** Tipo de publicación inicial heredado del flujo padre */
+    initialListingType?: 'gold_special' | 'gold_pro';
+    /** Estado inicial pausado heredado del flujo padre */
+    initialCreatePaused?: boolean;
+    /** Auto-búsqueda en Catálogo MeLi inicial heredada del flujo padre */
+    initialAutoSearchCatalog?: boolean;
+    /** Garantía inicial heredada del flujo padre ('' = sin override, respeta origen o default backend) */
+    initialWarrantyTime?: '1 mes' | '3 meses' | '6 meses' | '12 meses' | 'Sin garantía' | '';
+    /** Callback disparado UNA vez al finalizar handlePublish con el resultado por cuenta */
+    onPublished?: (results: PublishResultItem[]) => void;
+    /** Notifica al contenedor padre si hay una operación en curso (evita desmontar/navegar a media publicación) */
+    onBusyChange?: (busy: boolean) => void;
 }
 
 // -- Helpers ------------------------------------------------------------------
@@ -221,7 +244,23 @@ function PublishStepper({ trace }: { trace: Record<string, any> }) {
 }
 
 // -- Componente principal ------------------------------------------------------
-export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, imagenesBase = [], modalMode = false, codigoUniversal = '', sourcePublicacion, standaloneMode = false }: PublishPanelProps) {
+export function PublishPanel({
+    articulo_id,
+    nombreArticulo = '',
+    ficha_id,
+    imagenesBase = [],
+    modalMode = false,
+    codigoUniversal = '',
+    sourcePublicacion,
+    standaloneMode = false,
+    initialSelectedAccounts,
+    initialListingType,
+    initialCreatePaused,
+    initialAutoSearchCatalog,
+    initialWarrantyTime,
+    onPublished,
+    onBusyChange,
+}: PublishPanelProps) {
     // Cuentas
     const [accounts, setAccounts] = useState<Account[]>([]);
     const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
@@ -229,7 +268,9 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
 
     // Config
     const [categoryId, setCategoryId] = useState('');
-    const [listingType, setListingType] = useState('gold_special');
+    const [listingType, setListingType] = useState<string>(initialListingType || 'gold_special');
+    // '' = sin override (respeta garantía de publicación origen o default del backend)
+    const [warrantyTime, setWarrantyTime] = useState<string>(initialWarrantyTime ?? '');
 
     // Imágenes
     const [images, setImages] = useState<string[]>([]);
@@ -278,7 +319,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     const [catalogResults, setCatalogResults] = useState<any[]>([]);
     const [catalogProductId, setCatalogProductId] = useState<string | null>(null);
     const [catalogListing, setCatalogListing] = useState(false);
-    const [autoSearchCatalog, setAutoSearchCatalog] = useState(true);
+    const [autoSearchCatalog, setAutoSearchCatalog] = useState<boolean>(initialAutoSearchCatalog ?? true);
     const [catalogExplicitlyOmitted, setCatalogExplicitlyOmitted] = useState(false);
     const [searchingCatalog, setSearchingCatalog] = useState(false);
     const [forceDuplicate, setForceDuplicate] = useState(false);
@@ -371,7 +412,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     const [manualVariante, setManualVariante] = useState('');
     const [manualDescripcion, setManualDescripcion] = useState('');
     const [registerInCatalog, setRegisterInCatalog] = useState(false);
-    const [createPaused, setCreatePaused] = useState(false);
+    const [createPaused, setCreatePaused] = useState<boolean>(initialCreatePaused ?? false);
 
     // Semáforo 3 niveles por cuenta + soporte GTIN múltiple / Sin GTIN (Kit)
     const [accountDupMap, setAccountDupMap] = useState<Record<string, AccountDuplicateStatus>>({});
@@ -389,6 +430,17 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
     const activeGtinCaps: CategoryGtinCaps | null = dynamicGtinCaps ?? previewResult?.data?.trace?.paso_6_atributos?.gtin_caps ?? null;
     const allowsEmptyGtin = activeGtinCaps ? (activeGtinCaps.allows_empty_gtin ?? activeGtinCaps.has_empty_reason) : true;
 
+    // Notificar estado busy al contenedor padre (carrusel 1..N)
+    useEffect(() => {
+        onBusyChange?.(loading);
+    }, [loading, onBusyChange]);
+
+    useEffect(() => {
+        return () => {
+            onBusyChange?.(false);
+        };
+    }, [onBusyChange]);
+
     // -- Cargar cuentas ------------------------------------------------------
     useEffect(() => {
         supabase
@@ -396,10 +448,19 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
             .select('id, account_name')
             .eq('is_active', true)
             .then(({ data }) => {
-                setAccounts(data || []);
-                // Auto-seleccionar la primera cuenta por defecto
-                if (data && data.length > 0) setSelectedAccounts([data[0].id]);
+                const activeList = data || [];
+                setAccounts(activeList);
+                if (activeList.length > 0) {
+                    const activeIds = new Set(activeList.map(a => a.id));
+                    const validInitial = (initialSelectedAccounts || []).filter(id => activeIds.has(id));
+                    if (validInitial.length > 0) {
+                        setSelectedAccounts(validInitial);
+                    } else {
+                        setSelectedAccounts([activeList[0].id]);
+                    }
+                }
             });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Reglas de precio disponibles (para forzar una distinta a la automática)
@@ -982,6 +1043,14 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
         };
     }
 
+    function buildWarrantyPayload(): { warranty_type?: string; warranty_time?: string } {
+        if (!warrantyTime) return {};
+        if (warrantyTime === 'Sin garantía') {
+            return { warranty_type: 'Sin garantía' };
+        }
+        return { warranty_type: 'Garantía del vendedor', warranty_time: warrantyTime };
+    }
+
     function buildManualProductPayload() {
         if (articulo_id) return undefined;
         const w = parseDimNum(dimOverrides.SELLER_PACKAGE_WEIGHT);
@@ -1042,6 +1111,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                     shipping_mode: shippingMode,
                     cantidad_requerida: packQtyNum,
                     manufacturing_time_days: manufacturingDays !== '' ? Number(manufacturingDays) : null,
+                    ...buildWarrantyPayload(),
                     ...(effectiveForce ? { force_duplicate: true } : {}),
                     ...(priceOverride && Number(priceOverride) > 0 ? { price_override: Number(priceOverride) } : {}),
                     ...(stockOverride !== '' && Number(stockOverride) >= 0 ? { stock_override: Number(stockOverride) } : {}),
@@ -1127,6 +1197,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                     shipping_mode: shippingMode,
                     cantidad_requerida: packQtyNum,
                     manufacturing_time_days: manufacturingDays !== '' ? Number(manufacturingDays) : null,
+                    ...buildWarrantyPayload(),
                     ...(priceOverride && Number(priceOverride) > 0 ? { price_override: Number(priceOverride) } : {}),
                     ...(stockOverride !== '' && Number(stockOverride) >= 0 ? { stock_override: Number(stockOverride) } : {}),
                     ...(createPaused ? { create_paused: true } : {}),
@@ -1240,6 +1311,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                             shipping_mode: shippingMode,
                             cantidad_requerida: packQtyNum,
                             manufacturing_time_days: manufacturingDays !== '' ? Number(manufacturingDays) : null,
+                            ...buildWarrantyPayload(),
                             ...(catalogListing && catalogProductId
                                 ? { catalog_product_id: catalogProductId, catalog_listing: true }
                                 : (!catalogExplicitlyOmitted && autoSearchCatalog && gtinMode === 'gtin' && parsedEffectiveGtins.list.length === 1)
@@ -1259,6 +1331,7 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
             }
             setPublishResult({ status: 'multi', data: { results } });
             setStage('result');
+            onPublished?.(results);
         } catch (e: any) {
             setErrorMsg(e.message);
         } finally {
@@ -2819,6 +2892,22 @@ export function PublishPanel({ articulo_id, nombreArticulo = '', ficha_id, image
                                                 0 o vacío = envío inmediato (MeLi omite el tiempo). 1–60 = días de preparación.
                                                 {autoStockInfo ? ` Motor sugiere: ${autoStockInfo.dias_preparacion} día(s) (${autoStockInfo.modo === 'fisico_bodega' ? 'stock en bodega' : autoStockInfo.modo}).` : ''}
                                             </p>
+                                        </div>
+                                        {/* Garantía */}
+                                        <div>
+                                            <label className="text-[10px] font-bold uppercase text-[var(--text-faint)] tracking-wider block mb-1.5">Garantía</label>
+                                            <select
+                                                value={warrantyTime}
+                                                onChange={e => setWarrantyTime(e.target.value)}
+                                                className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg bg-[var(--surface)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                                            >
+                                                <option value="">Automática (1 mes o la de origen)</option>
+                                                <option value="1 mes">Garantía del vendedor · 1 mes</option>
+                                                <option value="3 meses">Garantía del vendedor · 3 meses</option>
+                                                <option value="6 meses">Garantía del vendedor · 6 meses</option>
+                                                <option value="12 meses">Garantía del vendedor · 12 meses</option>
+                                                <option value="Sin garantía">Sin garantía</option>
+                                            </select>
                                         </div>
                                         {/* Dimensiones del paquete */}
                                         <div>

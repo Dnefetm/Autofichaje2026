@@ -21,7 +21,7 @@ import {
     SlidersHorizontal,
 } from 'lucide-react';
 import Link from 'next/link';
-import { PublishPanel } from '@/components/publish-panel';
+import { PublishPanel, PublishResultItem } from '@/components/publish-panel';
 import { resolvePublishableImageUrls } from '@/lib/image-utils';
 
 interface FilaDai {
@@ -44,7 +44,7 @@ interface SelectedSku {
 
 interface LoteProgress {
     running: boolean;
-    mode: 'prepare' | 'preflight';
+    mode: 'prepare' | 'preflight' | 'editor';
     total: number;
     procesados: number;
     exitosos: number;
@@ -106,6 +106,12 @@ interface PreflightRow {
     error?: string;
 }
 
+interface EditorSkuStatus {
+    state: 'published' | 'partial' | 'error';
+    okCount: number;
+    totalCount: number;
+    itemIds: string[];
+}
 interface UnitPublishTarget {
     articulo_id: string;
     ficha_id?: string;
@@ -136,7 +142,11 @@ export default function PublicarDaiPage() {
     const [autoSearchCatalog, setAutoSearchCatalog] = useState(false);
     const [publishPaused, setPublishPaused] = useState(false);
     const [warrantyTime, setWarrantyTime] = useState<'1 mes' | '3 meses' | '6 meses' | '12 meses' | 'Sin garantía'>('1 mes');
-    const [unitPublishTarget, setUnitPublishTarget] = useState<UnitPublishTarget | null>(null);
+    const [editorQueue, setEditorQueue] = useState<UnitPublishTarget[]>([]);
+    const [editorIndex, setEditorIndex] = useState(0);
+    const [editorBusy, setEditorBusy] = useState(false);
+    const [editorOmittedSkus, setEditorOmittedSkus] = useState<string[]>([]);
+    const [editorStatus, setEditorStatus] = useState<Record<string, EditorSkuStatus>>({});
 
     const [loading, setLoading] = useState(false);
     const [preparando, setPreparando] = useState<string | null>(null);
@@ -448,10 +458,10 @@ export default function PublicarDaiPage() {
         }
     }
 
-    async function ejecutarLote(mode: 'prepare' | 'preflight') {
+    async function ejecutarLote(mode: 'prepare' | 'preflight' | 'editor') {
         const items = Object.values(seleccionados);
         if (items.length === 0 || lote.running || preflightLoading) return;
-        if (mode === 'preflight' && selectedAccounts.length === 0) {
+        if ((mode === 'preflight' || mode === 'editor') && selectedAccounts.length === 0) {
             setError('Selecciona al menos una tienda de destino MeLi antes de publicar.');
             return;
         }
@@ -477,7 +487,8 @@ export default function PublicarDaiPage() {
         let errCount = 0;
         let doneCount = 0;
         const readyIds: string[] = [];
-        const readyItems: Array<{ articulo_id: string; sku: string }> = [];
+        const readyItems: Array<{ articulo_id: string; sku: string; fallbackNombre?: string }> = [];
+        const failedSkus: string[] = [];
 
         for (const item of items) {
             if (cancelRef.current) break;
@@ -494,25 +505,27 @@ export default function PublicarDaiPage() {
                 readyArticuloIds: readyIds,
             });
             try {
-                // En modo preflight: si ya tiene ficha vinculada, no re-preparamos innecesariamente
+                // En modo preflight/editor: si ya tiene ficha vinculada, no re-preparamos innecesariamente
                 const existingArtId = artIdDe(item.sku) || item.articulo_id;
-                if (mode === 'preflight' && existingArtId) {
+                if ((mode === 'preflight' || mode === 'editor') && existingArtId) {
                     readyIds.push(existingArtId);
-                    readyItems.push({ articulo_id: existingArtId, sku: item.sku });
+                    readyItems.push({ articulo_id: existingArtId, sku: item.sku, fallbackNombre: item.descripcion });
                     okCount++;
                 } else {
                     const prep = await prepararSkuInterno(item.sku);
                     setResultado((prev) => ({ ...prev, [item.sku]: prep.merged }));
                     if (prep.ok && prep.articulo_id) {
                         readyIds.push(prep.articulo_id);
-                        readyItems.push({ articulo_id: prep.articulo_id, sku: item.sku });
+                        readyItems.push({ articulo_id: prep.articulo_id, sku: item.sku, fallbackNombre: item.descripcion });
                         okCount++;
                     } else {
                         errCount++;
+                        failedSkus.push(item.sku);
                     }
                 }
             } catch (e: any) {
                 errCount++;
+                failedSkus.push(item.sku);
                 setResultado((prev) => ({ ...prev, [item.sku]: { ok: false, error: e?.message || 'Error de red' } }));
             }
             doneCount++;
@@ -534,54 +547,137 @@ export default function PublicarDaiPage() {
         if (mode === 'preflight' && !cancelRef.current && readyItems.length > 0) {
             setClearSelectionAfterConfirm(true);
             await cargarPreflightParaItems(readyItems);
+        } else if (mode === 'editor' && !cancelRef.current) {
+            if (readyItems.length > 0) {
+                await abrirEditorParaItems(readyItems, failedSkus);
+            } else {
+                setError('No se pudo preparar ningún SKU para abrir el editor.');
+            }
         }
     }
 
-    async function revisarPreparadosAhora() {
+    async function revisarPreparadosAhora(targetMode: 'preflight' | 'editor' = 'editor') {
         if (selectedAccounts.length === 0) {
             setError('Selecciona al menos una tienda de destino MeLi.');
             return;
         }
         const pairs = Object.values(seleccionados)
-            .map((s) => ({ articulo_id: artIdDe(s.sku) || s.articulo_id || '', sku: s.sku }))
+            .map((s) => ({ articulo_id: artIdDe(s.sku) || s.articulo_id || '', sku: s.sku, fallbackNombre: s.descripcion }))
             .filter((x) => Boolean(x.articulo_id));
         const finalList =
             pairs.length > 0
                 ? pairs
                 : lote.readyArticuloIds.map((id) => ({ articulo_id: id, sku: id }));
         if (finalList.length === 0) return;
-        setClearSelectionAfterConfirm(true);
-        await cargarPreflightParaItems(finalList);
+        if (targetMode === 'editor') {
+            await abrirEditorParaItems(finalList);
+        } else {
+            setClearSelectionAfterConfirm(true);
+            await cargarPreflightParaItems(finalList);
+        }
+    }
+
+    async function abrirEditorParaItems(
+        readyList: Array<{ articulo_id: string; sku: string; fallbackNombre?: string }>,
+        omittedSkus: string[] = [],
+    ) {
+        // Deduplicar preservando orden de selección
+        const seen = new Set<string>();
+        const deduped: Array<{ articulo_id: string; sku: string; fallbackNombre?: string }> = [];
+        for (const item of readyList) {
+            if (!item.articulo_id || seen.has(item.articulo_id)) continue;
+            seen.add(item.articulo_id);
+            deduped.push(item);
+        }
+        if (deduped.length === 0) return;
+
+        const artMap = new Map<string, { nombre?: string; codigo_universal?: string | null; url_imagen?: string | null; imagenes?: any }>();
+        const fichaMap = new Map<string, string>();
+        const CHUNK = 50;
+
+        for (let i = 0; i < deduped.length; i += CHUNK) {
+            const ids = deduped.slice(i, i + CHUNK).map((x) => x.articulo_id);
+            const [{ data: arts }, { data: fichas }] = await Promise.all([
+                supabase
+                    .from('articulos')
+                    .select('articulo_id, nombre, codigo_universal, url_imagen, imagenes')
+                    .in('articulo_id', ids),
+                supabase
+                    .from('fichas_tecnicas')
+                    .select('id, articulo_id, updated_at')
+                    .in('articulo_id', ids)
+                    .order('updated_at', { ascending: false }),
+            ]);
+            for (const a of arts || []) {
+                artMap.set(String(a.articulo_id), a);
+            }
+            // Dedup: conservar solo la primera ficha (más reciente por updated_at DESC)
+            for (const fi of fichas || []) {
+                const key = String(fi.articulo_id);
+                if (!fichaMap.has(key) && fi.id) {
+                    fichaMap.set(key, String(fi.id));
+                }
+            }
+        }
+
+        const targets: UnitPublishTarget[] = deduped.map((item) => {
+            const art = artMap.get(item.articulo_id);
+            const rawImgs: Array<string | null | undefined> = [
+                art?.url_imagen,
+                ...(Array.isArray(art?.imagenes) ? art.imagenes : []),
+            ];
+            const latestFichaId = fichaMap.get(item.articulo_id);
+            return {
+                articulo_id: item.articulo_id,
+                ...(latestFichaId ? { ficha_id: latestFichaId } : {}),
+                sku: item.sku,
+                nombre: art?.nombre || item.fallbackNombre || item.sku,
+                codigo_universal: art?.codigo_universal || undefined,
+                imagenes: resolvePublishableImageUrls(rawImgs),
+            };
+        });
+
+        setEditorStatus({});
+        setEditorBusy(false);
+        setEditorOmittedSkus(omittedSkus);
+        setEditorIndex(0);
+        setEditorQueue(targets);
     }
 
     async function abrirPublishPanelCompleto(targetArtId: string, sku: string, fallbackNombre?: string) {
-        const [{ data: art }, { data: ficha }] = await Promise.all([
-            supabase
-                .from('articulos')
-                .select('nombre, codigo_universal, url_imagen, imagenes')
-                .eq('articulo_id', targetArtId)
-                .maybeSingle(),
-            supabase
-                .from('fichas_tecnicas')
-                .select('id')
-                .eq('articulo_id', targetArtId)
-                .order('actualizado_el', { ascending: false })
-                .limit(1)
-                .maybeSingle(),
-        ]);
+        await abrirEditorParaItems([{ articulo_id: targetArtId, sku, fallbackNombre }]);
+    }
 
-        const rawImgs: Array<string | null | undefined> = [
-            art?.url_imagen,
-            ...(Array.isArray(art?.imagenes) ? art.imagenes : []),
-        ];
-        setUnitPublishTarget({
-            articulo_id: targetArtId,
-            ...(ficha?.id ? { ficha_id: String(ficha.id) } : {}),
-            sku,
-            nombre: art?.nombre || fallbackNombre || sku,
-            codigo_universal: art?.codigo_universal || undefined,
-            imagenes: resolvePublishableImageUrls(rawImgs),
-        });
+    function handleEditorPublished(target: UnitPublishTarget, results: PublishResultItem[]) {
+        const okResults = results.filter((r) => r.ok);
+        const okCount = okResults.length;
+        const totalCount = results.length;
+        const state: EditorSkuStatus['state'] =
+            totalCount > 0 && okCount === totalCount ? 'published' : okCount > 0 ? 'partial' : 'error';
+        const itemIds = okResults.map((r) => r.item_id).filter((x): x is string => Boolean(x));
+
+        setEditorStatus((prev) => ({
+            ...prev,
+            [target.articulo_id]: { state, okCount, totalCount, itemIds },
+        }));
+
+        if (state === 'published') {
+            setSeleccionados((prev) => {
+                if (!prev[target.sku]) return prev;
+                const next = { ...prev };
+                delete next[target.sku];
+                return next;
+            });
+        }
+        cargarCola(selectedAccounts, filas);
+    }
+
+    function cerrarEditor() {
+        if (editorBusy) return;
+        setEditorQueue([]);
+        setEditorIndex(0);
+        setEditorOmittedSkus([]);
+        cargarCola(selectedAccounts, filas);
     }
 
     async function publicarUno(sku: string, existingCatId: string | null) {
@@ -1004,17 +1100,27 @@ export default function PublicarDaiPage() {
                                             disabled={totalSeleccionados === 0 || loading || preflightLoading}
                                             title="Solo crea/actualiza las fichas en tu catálogo sin publicar en MeLi"
                                         >
-                                            Solo preparar ({totalSeleccionados})
+                                            Solo preparar ficha ({totalSeleccionados})
                                         </Btn>
                                         <Btn
                                             size="sm"
+                                            variant="ghost"
                                             loading={preflightLoading}
                                             onClick={() => ejecutarLote('preflight')}
                                             disabled={totalSeleccionados === 0 || loading || selectedAccounts.length === 0}
-                                            title="Prepara lo necesario y abre el pre-vuelo con precio, stock, categoría y tiendas antes de publicar"
+                                            title="Tabla rápida para enviar en cola automática (sin abrir el editor completo)"
                                         >
                                             <SlidersHorizontal className="w-3.5 h-3.5 mr-1" />
-                                            Revisar y publicar ({totalSeleccionados})
+                                            Envío masivo rápido ({totalSeleccionados})
+                                        </Btn>
+                                        <Btn
+                                            size="sm"
+                                            onClick={() => ejecutarLote('editor')}
+                                            disabled={totalSeleccionados === 0 || loading || preflightLoading || selectedAccounts.length === 0}
+                                            title="Prepara lo necesario y abre el editor completo para 1 o N códigos con control total"
+                                        >
+                                            <Send className="w-3.5 h-3.5 mr-1" />
+                                            Publicar ({totalSeleccionados})
                                         </Btn>
                                     </>
                                 )}
@@ -1130,7 +1236,7 @@ export default function PublicarDaiPage() {
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-semibold">
                                     {lote.running
-                                        ? `${lote.mode === 'preflight' ? 'Preparando para pre-vuelo' : 'Preparando'} SKU ${lote.actual || ''} (${lote.procesados}/${lote.total})…`
+                                        ? `${lote.mode === 'editor' ? 'Preparando para editor' : lote.mode === 'preflight' ? 'Preparando para envío rápido' : 'Preparando'} SKU ${lote.actual || ''} (${lote.procesados}/${lote.total})…`
                                         : lote.cancelado
                                             ? `Proceso detenido por usuario (${lote.procesados}/${lote.total})`
                                             : `Preparación completada (${lote.procesados}/${lote.total})`}
@@ -1140,10 +1246,16 @@ export default function PublicarDaiPage() {
                                     {lote.errores > 0 && <span className="text-[var(--err)]">{lote.errores} errores</span>}
                                     {lote.encolados > 0 && <span className="text-blue-500">{lote.encolados} en cola MeLi</span>}
                                     {!lote.running && lote.mode === 'prepare' && lote.readyArticuloIds.length > 0 && !preflightRows && lote.encolados === 0 && (
-                                        <Btn size="sm" onClick={revisarPreparadosAhora} loading={preflightLoading} disabled={selectedAccounts.length === 0}>
-                                            <SlidersHorizontal className="w-3 h-3 mr-1" />
-                                            Revisar precio/stock y publicar ({lote.readyArticuloIds.length}) →
-                                        </Btn>
+                                        <>
+                                            <Btn size="sm" variant="ghost" onClick={() => revisarPreparadosAhora('preflight')} loading={preflightLoading} disabled={selectedAccounts.length === 0}>
+                                                <SlidersHorizontal className="w-3 h-3 mr-1" />
+                                                Envío masivo rápido ({lote.readyArticuloIds.length})
+                                            </Btn>
+                                            <Btn size="sm" onClick={() => revisarPreparadosAhora('editor')} disabled={selectedAccounts.length === 0}>
+                                                <Send className="w-3 h-3 mr-1" />
+                                                Publicar ({lote.readyArticuloIds.length}) →
+                                            </Btn>
+                                        </>
                                     )}
                                 </div>
                             </div>
@@ -1486,25 +1598,23 @@ export default function PublicarDaiPage() {
                                                             )
                                                         )}
                                                         {catId ? (
-                                                            <>
-                                                                <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor} title={artId ? 'Regenerar ficha desde web del proveedor' : 'Vincular y enriquecer desde web del proveedor'}>
-                                                                    {artId ? 'Rehacer' : 'Vincular'}
-                                                                </Btn>
-                                                                <Btn
-                                                                    size="sm"
-                                                                    disabled={lote.running || preflightLoading || selectedAccounts.length === 0}
-                                                                    loading={publicandoSku === f.sku_proveedor}
-                                                                    onClick={() => publicarUno(f.sku_proveedor, catId)}
-                                                                    title="Abrir pre-vuelo de precio/stock y publicar en las tiendas seleccionadas"
-                                                                >
-                                                                    <Send className="w-3 h-3 mr-1" /> Publicar
-                                                                </Btn>
-                                                            </>
+                                                            <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor} title={artId ? 'Regenerar ficha desde web del proveedor' : 'Vincular y enriquecer desde web del proveedor'}>
+                                                                {artId ? 'Rehacer' : 'Vincular'}
+                                                            </Btn>
                                                         ) : (
-                                                            <Btn size="sm" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor}>
+                                                            <Btn size="sm" variant="ghost" disabled={lote.running} onClick={() => preparar(f.sku_proveedor)} loading={preparando === f.sku_proveedor}>
                                                                 Preparar
                                                             </Btn>
                                                         )}
+                                                        <Btn
+                                                            size="sm"
+                                                            disabled={lote.running || preflightLoading || selectedAccounts.length === 0}
+                                                            loading={publicandoSku === f.sku_proveedor}
+                                                            onClick={() => publicarUno(f.sku_proveedor, catId)}
+                                                            title="Prepara si hace falta y abre el editor completo para publicar en las tiendas seleccionadas"
+                                                        >
+                                                            <Send className="w-3 h-3 mr-1" /> Publicar
+                                                        </Btn>
                                                     </div>
                                                 </td>
                                             </tr>
@@ -1642,43 +1752,209 @@ export default function PublicarDaiPage() {
                     )}
                 </Card>
 
-                {/* Modal: Editor completo real (<PublishPanel />) para publicar 1 SKU */}
-                {unitPublishTarget && (
-                    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 overflow-y-auto">
-                        <div className="w-full max-w-4xl bg-[var(--bg)] border border-[var(--border)] rounded-2xl shadow-2xl overflow-hidden my-6">
-                            <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)]">
-                                <div>
-                                    <h3 className="text-sm font-bold text-[var(--text)]">
-                                        Publicar SKU <span className="font-mono">{unitPublishTarget.sku}</span> — Editor completo
-                                    </h3>
-                                    <p className="text-xs text-[var(--text-muted)] truncate max-w-xl">
-                                        {unitPublishTarget.nombre}
-                                    </p>
+                {/* Modal carrusel supervisado 1..N: reutiliza <PublishPanel /> real con control total */}
+                {editorQueue.length > 0 && (() => {
+                    const activeTarget = editorQueue[editorIndex] || editorQueue[0];
+                    const activeStatus = editorStatus[activeTarget.articulo_id];
+                    const isMulti = editorQueue.length > 1;
+                    const publishedCount = editorQueue.filter((q) => editorStatus[q.articulo_id]?.state === 'published').length;
+                    const pendingCount = editorQueue.length - publishedCount;
+                    let nextPendingIndex = -1;
+                    for (let i = editorIndex + 1; i < editorQueue.length; i++) {
+                        if (editorStatus[editorQueue[i].articulo_id]?.state !== 'published') {
+                            nextPendingIndex = i;
+                            break;
+                        }
+                    }
+                    if (nextPendingIndex === -1) {
+                        for (let i = 0; i < editorIndex; i++) {
+                            if (editorStatus[editorQueue[i].articulo_id]?.state !== 'published') {
+                                nextPendingIndex = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    return (
+                        <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 overflow-y-auto">
+                            <div className="w-full max-w-4xl bg-[var(--bg)] border border-[var(--border)] rounded-2xl shadow-2xl overflow-hidden my-6">
+                                {/* Header único unificado (sin anidación) */}
+                                <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)] space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-3">
+                                        <div className="min-w-0">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <h3 className="text-sm font-bold text-[var(--text)]">
+                                                    Publicar SKU <span className="font-mono">{activeTarget.sku}</span>
+                                                </h3>
+                                                {isMulti && (
+                                                    <span className="px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[var(--accent)] text-[11px] font-bold font-mono">
+                                                        {editorIndex + 1} de {editorQueue.length}
+                                                    </span>
+                                                )}
+                                                {isMulti && (
+                                                    <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                                                        {publishedCount} publicados · {pendingCount} pendientes
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <p className="text-xs text-[var(--text-muted)] truncate max-w-xl">
+                                                {activeTarget.nombre}
+                                            </p>
+                                        </div>
+
+                                        <div className="flex items-center gap-1.5">
+                                            {isMulti && (
+                                                <>
+                                                    <Btn
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        disabled={editorBusy || editorIndex <= 0}
+                                                        onClick={() => setEditorIndex((i) => Math.max(0, i - 1))}
+                                                    >
+                                                        ← Anterior
+                                                    </Btn>
+                                                    <Btn
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        disabled={editorBusy || editorIndex >= editorQueue.length - 1}
+                                                        onClick={() => setEditorIndex((i) => Math.min(editorQueue.length - 1, i + 1))}
+                                                    >
+                                                        Siguiente →
+                                                    </Btn>
+                                                </>
+                                            )}
+                                            <button
+                                                type="button"
+                                                disabled={editorBusy}
+                                                onClick={cerrarEditor}
+                                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-50"
+                                            >
+                                                <X className="w-4 h-4" /> {editorBusy ? 'Publicando…' : 'Cerrar'}
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {editorOmittedSkus.length > 0 && (
+                                        <div className="px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-600 flex items-center gap-1.5">
+                                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                            <span>
+                                                Se omitieron {editorOmittedSkus.length} SKU(s) por error al preparar: <span className="font-mono font-semibold">{editorOmittedSkus.join(', ')}</span>
+                                            </span>
+                                        </div>
+                                    )}
+
+                                    {isMulti && (
+                                        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 whitespace-nowrap">
+                                            {editorQueue.map((item, idx) => {
+                                                const st = editorStatus[item.articulo_id];
+                                                const isActive = idx === editorIndex;
+                                                const badge =
+                                                    st?.state === 'published'
+                                                        ? '✓'
+                                                        : st?.state === 'partial'
+                                                            ? `⚠ ${st.okCount}/${st.totalCount}`
+                                                            : st?.state === 'error'
+                                                                ? '✗'
+                                                                : '';
+                                                const tone =
+                                                    st?.state === 'published'
+                                                        ? 'border-[var(--ok)]/50 bg-[var(--ok)]/10 text-[var(--ok)]'
+                                                        : st?.state === 'partial'
+                                                            ? 'border-amber-500/50 bg-amber-500/10 text-amber-600'
+                                                            : st?.state === 'error'
+                                                                ? 'border-[var(--err)]/50 bg-[var(--err)]/10 text-[var(--err)]'
+                                                                : 'border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)]';
+                                                return (
+                                                    <button
+                                                        key={item.articulo_id}
+                                                        type="button"
+                                                        disabled={editorBusy}
+                                                        onClick={() => setEditorIndex(idx)}
+                                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors disabled:opacity-50 ${tone} ${
+                                                            isActive ? 'ring-2 ring-[var(--accent)] font-bold' : 'hover:border-[var(--accent)]/60'
+                                                        }`}
+                                                        title={item.nombre}
+                                                    >
+                                                        <span>{item.sku}</span>
+                                                        {badge && <span>{badge}</span>}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setUnitPublishTarget(null);
-                                        cargarCola(selectedAccounts, filas);
-                                    }}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"
-                                >
-                                    <X className="w-4 h-4" /> Cerrar
-                                </button>
-                            </div>
-                            <div className="p-4">
-                                <PublishPanel
-                                    modalMode
-                                    articulo_id={unitPublishTarget.articulo_id}
-                                    ficha_id={unitPublishTarget.ficha_id}
-                                    nombreArticulo={unitPublishTarget.nombre}
-                                    codigoUniversal={unitPublishTarget.codigo_universal}
-                                    imagenesBase={unitPublishTarget.imagenes}
-                                />
+
+                                <div className="p-4 space-y-3">
+                                    {activeStatus?.state === 'published' && (
+                                        <div className="px-3.5 py-2 rounded-lg bg-[var(--ok)]/10 border border-[var(--ok)]/30 text-xs text-[var(--ok)] font-semibold flex items-center gap-2">
+                                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                            <span>
+                                                Ya publicado en esta sesión{activeStatus.itemIds.length > 0 ? ` (${activeStatus.itemIds.join(', ')})` : ''}
+                                            </span>
+                                        </div>
+                                    )}
+                                    {activeStatus?.state === 'partial' && (
+                                        <div className="px-3.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-600 font-semibold flex items-center gap-2">
+                                            <AlertCircle className="w-4 h-4 shrink-0" />
+                                            <span>
+                                                Publicación parcial ({activeStatus.okCount}/{activeStatus.totalCount} tienda(s) OK){activeStatus.itemIds.length > 0 ? ` · ${activeStatus.itemIds.join(', ')}` : ''}
+                                            </span>
+                                        </div>
+                                    )}
+
+                                    {/*
+                                      CRÍTICO: key={activeTarget.articulo_id} obliga a React a desmontar/remozar
+                                      PublishPanel al cambiar de SKU en el carrusel 1..N, evitando fuga de
+                                      overrides (precio, stock, título, descripción, fotos, preview/result).
+                                    */}
+                                    <PublishPanel
+                                        key={activeTarget.articulo_id}
+                                        modalMode
+                                        articulo_id={activeTarget.articulo_id}
+                                        ficha_id={activeTarget.ficha_id}
+                                        nombreArticulo={activeTarget.nombre}
+                                        codigoUniversal={activeTarget.codigo_universal}
+                                        imagenesBase={activeTarget.imagenes}
+                                        initialSelectedAccounts={selectedAccounts}
+                                        initialListingType={listingType}
+                                        initialCreatePaused={publishPaused}
+                                        initialAutoSearchCatalog={autoSearchCatalog}
+                                        initialWarrantyTime={warrantyTime}
+                                        onBusyChange={setEditorBusy}
+                                        onPublished={(results) => handleEditorPublished(activeTarget, results)}
+                                    />
+                                </div>
+
+                                {activeStatus && (activeStatus.state === 'published' || activeStatus.state === 'partial') && (
+                                    <div className="px-5 py-3 border-t border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-xs text-[var(--text-muted)]">
+                                            {publishedCount} de {editorQueue.length} SKU(s) completados en esta sesión.
+                                        </span>
+                                        {nextPendingIndex !== -1 ? (
+                                            <Btn
+                                                size="sm"
+                                                disabled={editorBusy}
+                                                onClick={() => setEditorIndex(nextPendingIndex)}
+                                            >
+                                                Siguiente pendiente: SKU {editorQueue[nextPendingIndex].sku} ({nextPendingIndex + 1} de {editorQueue.length}) →
+                                            </Btn>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                disabled={editorBusy}
+                                                onClick={cerrarEditor}
+                                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--ok)] text-white text-xs font-bold hover:brightness-110 disabled:opacity-50"
+                                            >
+                                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                                Todo publicado ({editorQueue.length}/{editorQueue.length}) — Cerrar
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         </div>
-                    </div>
-                )}
+                    );
+                })()}
             </Page>
         </div>
     );
