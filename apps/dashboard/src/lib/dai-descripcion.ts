@@ -111,9 +111,14 @@ function titleCase(s: string): string {
     return s.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
 }
 
-/** Quita el sufijo "OEM 12371-0L210" para dejar una descripción limpia. */
+/** Quita el sufijo "OEM ..." (incluyendo códigos múltiples separados por coma/Y) para dejar una descripción limpia. */
 function limpiarAplicacion(app: string): string {
-    return app.replace(/\s*OEM\s*[\w-]+/i, '').replace(/\s+/g, ' ').trim();
+    return app
+        .replace(/\s*\bOEM\b[\s\S]*$/i, '')
+        .replace(/\s*\b(?:EQUIV|REF)\.?\s+[\s\S]*$/i, '')
+        .replace(/(?:\s+\bY\b)?[\s,.;:/-]+$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
 }
 
 /** Construye el título legible para el artículo DAI. */

@@ -157,11 +157,12 @@ export async function POST(req: NextRequest) {
 
         const crudo = String(fila.descripcion ?? '').trim();
         const nombreActual = String(artActual?.nombre ?? '');
-        if (!nombreActual || nombreActual === crudo || nombreActual === sku) {
+        const tieneBasuraOem = /\bOEM\b/i.test(nombreActual) || /\bY\s+[A-Z0-9]{4,}-[A-Z0-9]{2,}/i.test(nombreActual);
+        if (!nombreActual || nombreActual === crudo || nombreActual === sku || tieneBasuraOem) {
             patch.nombre = titulo.slice(0, 200);
         }
         const descripcionActual = String(artActual?.descripcion ?? '');
-        if (!descripcionActual || descripcionActual.startsWith(crudo)) {
+        if (!descripcionActual || descripcionActual.startsWith(crudo) || tieneBasuraOem) {
             patch.descripcion = descripcion.slice(0, 2000);
         }
 
