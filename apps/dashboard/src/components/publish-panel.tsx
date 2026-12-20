@@ -1279,7 +1279,35 @@ export function PublishPanel({
                     return { id, value_name: unit && !tieneUnidad ? `${raw} ${unit}` : raw };
                 });
             const identOvList = buildIdentOverrides();
-            const allOverrides = [...attrOvList, ...dimOvList, ...identOvList];
+            // Preservar atributos requeridos ya resueltos en Preview para que un re-intento de GPT no los pierda (evita 422 al publicar)
+            const MANAGED_ATTR_IDS = new Set([
+                'BRAND', 'MODEL', 'SELLER_SKU', 'GTIN', 'EAN', 'UPC', 'EMPTY_GTIN_REASON', 'ITEM_CONDITION',
+                'SELLER_PACKAGE_HEIGHT', 'SELLER_PACKAGE_WIDTH', 'SELLER_PACKAGE_LENGTH', 'SELLER_PACKAGE_WEIGHT', 'SELLER_PACKAGE_TYPE',
+            ]);
+            const previewReqIds = new Set<string>(
+                Array.isArray(previewResult?.data?.trace?.paso_6_atributos?.required_attrs)
+                    ? previewResult.data.trace.paso_6_atributos.required_attrs.map((a: any) => String(a.id))
+                    : [],
+            );
+            const userOvIds = new Set(Object.keys(attrOverrides));
+            const previewReqBaseline = (
+                Array.isArray(previewResult?.data?.trace?.paso_8_attributes_final)
+                    ? previewResult.data.trace.paso_8_attributes_final
+                    : []
+            )
+                .filter((a: any) =>
+                    a?.id &&
+                    previewReqIds.has(String(a.id)) &&
+                    !userOvIds.has(String(a.id)) &&
+                    !MANAGED_ATTR_IDS.has(String(a.id)) &&
+                    (a.value_id != null || (a.value_name != null && String(a.value_name).trim() !== '')),
+                )
+                .map((a: any) => ({
+                    id: String(a.id),
+                    ...(a.value_id != null ? { value_id: String(a.value_id) } : {}),
+                    ...(a.value_name != null ? { value_name: String(a.value_name) } : {}),
+                }));
+            const allOverrides = [...previewReqBaseline, ...attrOvList, ...dimOvList, ...identOvList];
             const manualPayload = buildManualProductPayload();
 
             const results: any[] = [];

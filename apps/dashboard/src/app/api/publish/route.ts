@@ -1497,6 +1497,48 @@ export async function POST(req: NextRequest) {
         };
 
 
+        // Mapeo determinista de VEHICLE_TYPE ANTES del AI (evita 422 cuando GPT omite o inventa value_id)
+        if (!attributes.some((a) => a.id === 'VEHICLE_TYPE')) {
+            const vtAttr = effectiveRequiredAttrs.find((a: any) => a.id === 'VEHICLE_TYPE');
+            if (vtAttr && Array.isArray(vtAttr.values) && vtAttr.values.length > 0) {
+                const normText = (s: any) =>
+                    String(s ?? '')
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .toLowerCase()
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                const hasCarCompats =
+                    Array.isArray(resolved.atributos_especificos?.compatibilidades) &&
+                    resolved.atributos_especificos.compatibilidades.length > 0;
+                const haystack = normText(
+                    [resolved.nombre, resolved.descripcion, category_path, resolved.categoria].filter(Boolean).join(' '),
+                );
+                const mentionsCar = /\b(?:auto|carro|camioneta|vehiculo)\b/.test(haystack);
+                const mentionsMoto = /\b(?:moto|motocicleta|cuatriciclo|atv|scooter)\b/.test(haystack);
+                const mentionsHeavy = /\b(?:tractocami|trailer|linea\s+pesada|camion\s+pesado|autobus|bus)\b/.test(haystack);
+                const vals = vtAttr.values.map((v: any) => ({
+                    id: String(v.id),
+                    name: String(v.name),
+                    norm: normText(v.name),
+                }));
+                let chosen: { id: string; name: string; norm: string } | undefined;
+                if (mentionsMoto && !mentionsCar && !hasCarCompats) {
+                    chosen = vals.find((v: any) => /moto|cuatriciclo/.test(v.norm));
+                } else if (mentionsHeavy && !hasCarCompats) {
+                    chosen = vals.find((v: any) => /pesad|camion/.test(v.norm));
+                } else {
+                    chosen = vals.find((v: any) => /carro|auto|camioneta/.test(v.norm));
+                }
+                if (!chosen && isAutomotiveCategory) {
+                    chosen = vals[0];
+                }
+                if (chosen) {
+                    attributes.push({ id: 'VEHICLE_TYPE', value_id: chosen.id, value_name: chosen.name });
+                }
+            }
+        }
+
         // Atributos requeridos que NO pudimos mapear automáticamente
         const mappedIds = new Set(attributes.map(a => a.id));
         const hasEmptyReasonAttr = mappedIds.has('EMPTY_GTIN_REASON');
@@ -1538,23 +1580,69 @@ export async function POST(req: NextRequest) {
             aiResult.family_name = truncarTitulo(limpiarTitulo(aiResult.family_name), 60);
         }
 
-        // Construir mapa de valores permitidos por atributo para validación posterior
+        // Construir mapa de valores permitidos por atributo para validación y rescate posterior
+        const normAttrVal = (s: any) =>
+            String(s ?? '')
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .toLowerCase()
+                .replace(/\s+/g, ' ')
+                .trim();
         const allowedValuesByAttr: Map<string, Set<string>> = new Map();
+        const allowedValueObjsByAttr: Map<string, Array<{ id: string; name: string; norm: string }>> = new Map();
         for (const attr of effectiveRequiredAttrs) {
             if (attr.values?.length > 0) {
                 allowedValuesByAttr.set(attr.id, new Set(attr.values.map((v: any) => String(v.id))));
+                allowedValueObjsByAttr.set(
+                    attr.id,
+                    attr.values.map((v: any) => ({
+                        id: String(v.id),
+                        name: String(v.name),
+                        norm: normAttrVal(v.name),
+                    })),
+                );
             }
         }
 
-        // Filtrar atributos AI: descartar los que tengan value_id inválido para la categoría
+        // Filtrar atributos AI: rescatar por value_name cuando value_id sea inválido o falte
         const validatedAIAttrs: typeof aiResult.attributes = [];
         const invalidAIAttrs: Array<{ id: string; value_id?: string; reason: string }> = [];
         for (const aiAttr of aiResult.attributes) {
-            if (aiAttr.value_id && allowedValuesByAttr.has(aiAttr.id)) {
-                if (!allowedValuesByAttr.get(aiAttr.id)!.has(String(aiAttr.value_id))) {
-                    invalidAIAttrs.push({ ...aiAttr, reason: `value_id '${aiAttr.value_id}' no existe en los valores permitidos de ${aiAttr.id}` });
-                    continue; // no incluir este atributo inválido
+            if (allowedValuesByAttr.has(aiAttr.id)) {
+                const allowedIds = allowedValuesByAttr.get(aiAttr.id)!;
+                const allowedObjs = allowedValueObjsByAttr.get(aiAttr.id) || [];
+                if (aiAttr.value_id && allowedIds.has(String(aiAttr.value_id))) {
+                    const official = allowedObjs.find((o) => o.id === String(aiAttr.value_id));
+                    validatedAIAttrs.push({
+                        ...aiAttr,
+                        value_id: String(aiAttr.value_id),
+                        value_name: official?.name || aiAttr.value_name,
+                    });
+                    continue;
                 }
+                const targetNorm = normAttrVal(aiAttr.value_name);
+                if (targetNorm) {
+                    let rescued = allowedObjs.find((o) => o.norm === targetNorm);
+                    if (!rescued) {
+                        const subMatches = allowedObjs.filter(
+                            (o) => o.norm.includes(targetNorm) || targetNorm.includes(o.norm),
+                        );
+                        if (subMatches.length === 1) rescued = subMatches[0];
+                    }
+                    if (rescued) {
+                        validatedAIAttrs.push({
+                            id: aiAttr.id,
+                            value_id: rescued.id,
+                            value_name: rescued.name,
+                        });
+                        continue;
+                    }
+                }
+                invalidAIAttrs.push({
+                    ...aiAttr,
+                    reason: `value_id '${aiAttr.value_id ?? ''}' / value_name '${aiAttr.value_name ?? ''}' no existe en los valores permitidos de ${aiAttr.id}`,
+                });
+                continue;
             }
             validatedAIAttrs.push(aiAttr);
         }
