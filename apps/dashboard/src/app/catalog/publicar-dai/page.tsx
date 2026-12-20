@@ -838,32 +838,6 @@ export default function PublicarDaiPage() {
         });
     }
 
-    async function borrar(sku: string) {
-        const artId = artIdDe(sku);
-        if (!artId) return;
-        if (!confirm(`¿Borrar solo la ficha técnica generada del código ${sku}? Tu artículo del catálogo y tu stock en bodega NO se tocarán.`)) return;
-        setPreparando(sku);
-        setError(null);
-        try {
-            const r = await fetch(`/api/catalog/${artId}?solo_ficha=1`, { method: 'DELETE' });
-            const d = await r.json();
-            if (!d.ok) {
-                setError(d.error || 'No se pudo borrar la ficha');
-                return;
-            }
-            setResultado((prev) => {
-                const n = { ...prev };
-                delete n[sku];
-                return n;
-            });
-            setPublishMsg(`Ficha técnica de ${sku} eliminada. Tu artículo y stock en bodega permanecen intactos.`);
-        } catch (e: any) {
-            setError(e.message);
-        } finally {
-            setPreparando(null);
-        }
-    }
-
     async function eliminarPublicacion(pubId: string, extId: string) {
         if (!confirm(`¿Cerrar y eliminar definitivamente ${extId} de Mercado Libre? Esta acción no se puede deshacer.`)) return;
         setEliminandoPubId(pubId);
@@ -1580,11 +1554,6 @@ export default function PublicarDaiPage() {
                                                 </td>
                                                 <td className="px-3 py-2 text-right whitespace-nowrap">
                                                     <div className="flex items-center justify-end gap-1.5">
-                                                        {artId && (
-                                                            <button onClick={() => borrar(f.sku_proveedor)} disabled={lote.running || preparando === f.sku_proveedor} className="text-[10px] font-semibold text-[var(--err)] hover:underline disabled:opacity-50" title="Borra solo la ficha técnica (no toca el artículo ni el stock en bodega)">
-                                                                Borrar ficha
-                                                            </button>
-                                                        )}
                                                         {proveedor === 'DAI Autopartes' && (
                                                             artId && r !== undefined && !r.w360 ? (
                                                                 <span className="text-[10px] text-[var(--text-faint)] italic">Sin 360 en DAI</span>
