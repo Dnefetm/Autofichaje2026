@@ -9,6 +9,12 @@ import {
     sanitizeDaiAplicaciones,
     normalizeVehicleKey,
     normalizeLooseMatch,
+    matchEngineTopValues,
+    matchBodyTypeTopValues,
+    matchDoorsTopValues,
+    matchTransmissionTopValues,
+    matchDriveTypeTopValues,
+    type TopValueOption,
 } from './meli-compat-sanitizer';
 
 export interface MeliPackageSnapshot {
@@ -1835,12 +1841,33 @@ export class MeliAdapter implements MarketplaceAdapter {
             return resp.data;
         };
 
+        const BASE_COMPAT_ATTR_IDS = new Set(['BRAND', 'CAR_AND_VAN_MODEL', 'YEAR']);
+
         const postSingleFamilies = async (fams: any[], labelPrefix: string) => {
             for (const singleFam of fams) {
+                const yr = (singleFam?.attributes || []).find((a: any) => a?.id === 'YEAR')?.value_name || '';
                 try {
                     await postBody({ ...baseMeta, products_families: [singleFam] });
                 } catch (sErr: any) {
-                    const yr = (singleFam?.attributes || []).find((a: any) => a?.id === 'YEAR')?.value_name || '';
+                    const attrs: any[] = Array.isArray(singleFam?.attributes) ? singleFam.attributes : [];
+                    const hasRefinedAttrs = attrs.some((a: any) => a?.id && !BASE_COMPAT_ATTR_IDS.has(a.id));
+                    if (sErr?.response?.status === 400 && hasRefinedAttrs) {
+                        // Respaldo de seguridad: si MeLi rechaza algún atributo secundario, reintentar 1 vez con la terna base + note
+                        const baseFam = {
+                            ...singleFam,
+                            attributes: attrs.filter((a: any) => BASE_COMPAT_ATTR_IDS.has(a?.id)),
+                        };
+                        try {
+                            await postBody({ ...baseMeta, products_families: [baseFam] });
+                            warnings.push(
+                                `${labelPrefix}${yr ? ` ${yr}` : ''}: se aplicó familia base (sin sub-atributos) tras 400: ${formatAxiosError(sErr)}`,
+                            );
+                            continue;
+                        } catch (fbErr: any) {
+                            warnings.push(`${labelPrefix}${yr ? ` ${yr}` : ''} (fallback base): ${formatAxiosError(fbErr)}`);
+                            continue;
+                        }
+                    }
                     warnings.push(`${labelPrefix}${yr ? ` ${yr}` : ''}: ${formatAxiosError(sErr)}`);
                 }
             }
@@ -1928,9 +1955,10 @@ export class MeliAdapter implements MarketplaceAdapter {
 
     /**
      * resolveCompatibilityFamilies — Sanitiza aplicaciones vehiculares, consulta cache persistente
-     * (`meli_vehiculo_puente`) y `top_values` de MeLi (1 llamada por attr/brand en memoria),
-     * y arma `products_families` SOLO con BRAND, CAR_AND_VAN_MODEL y YEAR validados
-     * (sin emitir textos crudos tóxicos ni años inválidos que provoquen HTTP 400).
+     * (`meli_vehiculo_puente`) para `BRAND`/`CAR_AND_VAN_MODEL`/`YEAR`, y encadena `top_values`
+     * en cascada para refinar cada familia con atributos específicos oficiales de MLM:
+     * `CAR_AND_VAN_ENGINE`, `CAR_AND_VAN_BODY_TYPE`, `BODY_DOORS_NUMBER`,
+     * `TRANSMISSION_CONTROL_TYPE`, `DRIVE_TYPE` y `note`.
      */
     async resolveCompatibilityFamilies(
         accountId: string,
@@ -1944,6 +1972,9 @@ export class MeliAdapter implements MarketplaceAdapter {
             discarded: number;
             discarded_years: number;
             resolved_families: number;
+            refined_families: number;
+            refined_attributes_used: string[];
+            sample_families: string[];
             unresolved_models: string[];
             cache_hits: number;
             api_calls: number;
@@ -1952,6 +1983,8 @@ export class MeliAdapter implements MarketplaceAdapter {
         if (!Array.isArray(aplicaciones) || aplicaciones.length === 0) return null;
         const DOMAIN = 'MLM-CARS_AND_VANS_FOR_COMPATIBILITIES';
         const MAX_FAMILIES = 1000;
+        const MAX_SPEC_API_CALLS = 60;
+        const MAX_BRANCHES_PER_YEAR = 6;
         const NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
         const { valid, discarded } = sanitizeDaiAplicaciones(aplicaciones);
@@ -1960,11 +1993,23 @@ export class MeliAdapter implements MarketplaceAdapter {
         const accessToken = await this.getAccessToken(accountId);
 
         let apiCalls = 0;
+        let specApiCalls = 0;
         let cacheHits = 0;
         let discardedYears = 0;
+        let refinedFamilies = 0;
+        const refinedAttrsUsed = new Set<string>();
+        const sampleFamilies: string[] = [];
+
+        type SecondaryCompatAttrId =
+            | 'CAR_AND_VAN_ENGINE'
+            | 'CAR_AND_VAN_BODY_TYPE'
+            | 'BODY_DOORS_NUMBER'
+            | 'TRANSMISSION_CONTROL_TYPE'
+            | 'DRIVE_TYPE';
+        type AnyCompatAttrId = 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR' | SecondaryCompatAttrId;
 
         // Cache en memoria de la lista completa de top_values por (attrId, parentKey)
-        const topValuesListCache = new Map<string, Array<{ id: string; name: string }>>();
+        const topValuesListCache = new Map<string, TopValueOption[]>();
         const brandResolvedCache = new Map<string, { id: string | null; name: string | null }>();
         const modelResolvedCache = new Map<string, { id: string | null; name: string | null }>();
         const yearResolvedCache = new Map<string, { id: string | null; name: string | null }>();
@@ -2035,10 +2080,10 @@ export class MeliAdapter implements MarketplaceAdapter {
         };
 
         const fetchTopValuesList = async (
-            attrId: 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR',
+            attrId: AnyCompatAttrId,
             known: Array<{ id: string; value_id: string }>,
             parentKey: string,
-        ): Promise<Array<{ id: string; name: string }>> => {
+        ): Promise<TopValueOption[]> => {
             const cKey = `${attrId}||${parentKey}`;
             if (topValuesListCache.has(cKey)) return topValuesListCache.get(cKey)!;
             try {
@@ -2239,6 +2284,38 @@ export class MeliAdapter implements MarketplaceAdapter {
                 }
             }
 
+            const refinementSteps: Array<{
+                attrId: SecondaryCompatAttrId;
+                shouldRun: boolean;
+                matcher: (list: TopValueOption[]) => TopValueOption[];
+            }> = [
+                {
+                    attrId: 'CAR_AND_VAN_ENGINE',
+                    shouldRun: Boolean(app.engineDisplacement),
+                    matcher: (list) => matchEngineTopValues(list, app),
+                },
+                {
+                    attrId: 'CAR_AND_VAN_BODY_TYPE',
+                    shouldRun: app.bodyTypeCandidates.length > 0,
+                    matcher: (list) => matchBodyTypeTopValues(list, app.bodyTypeCandidates),
+                },
+                {
+                    attrId: 'BODY_DOORS_NUMBER',
+                    shouldRun: Boolean(app.doorsNumber),
+                    matcher: (list) => matchDoorsTopValues(list, app.doorsNumber),
+                },
+                {
+                    attrId: 'TRANSMISSION_CONTROL_TYPE',
+                    shouldRun: Boolean(app.transmissionHint),
+                    matcher: (list) => matchTransmissionTopValues(list, app.transmissionHint),
+                },
+                {
+                    attrId: 'DRIVE_TYPE',
+                    shouldRun: Boolean(app.driveTypeHint),
+                    matcher: (list) => matchDriveTypeTopValues(list, app.driveTypeHint),
+                },
+            ];
+
             for (const y of app.years) {
                 const yKey = String(y);
                 const yHit = yearResolvedCache.get(`${brandId}||${modelId}||${yKey}`);
@@ -2247,22 +2324,86 @@ export class MeliAdapter implements MarketplaceAdapter {
                     continue;
                 }
 
-                const key = `${brandId}||${modelId}||${yKey}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-
                 const yearAttr = yHit?.id && yHit.id !== '__PASSTHROUGH__'
                     ? { id: 'YEAR', value_id: yHit.id, value_name: yHit.name || yKey }
                     : { id: 'YEAR', value_name: yKey };
 
-                families.push({
-                    domain_id: DOMAIN,
-                    attributes: [
-                        { id: 'BRAND', value_id: brandId },
-                        { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
-                        yearAttr,
-                    ],
-                });
+                const baseLabel = `${brandHit.name || app.rawBrand} ${modelHit.name || app.rawModel} ${yHit?.name || yKey}`;
+                let branches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [
+                    {
+                        attrs: [
+                            { id: 'BRAND', value_id: brandId },
+                            { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
+                            yearAttr,
+                        ],
+                        labels: [baseLabel],
+                        refined: false,
+                    },
+                ];
+
+                // Cascada encadenada con known_attributes reales (solo cache en memoria; NO escribir en meli_vehiculo_puente)
+                for (const step of refinementSteps) {
+                    if (!step.shouldRun) continue;
+                    const nextBranches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [];
+                    for (const br of branches) {
+                        const known = br.attrs
+                            .filter((a: any) => a?.id && a?.value_id && a.value_id !== '__PASSTHROUGH__')
+                            .map((a: any) => ({ id: String(a.id), value_id: String(a.value_id) }));
+                        const parentKey = known
+                            .map((k) => `${k.id}=${k.value_id}`)
+                            .sort()
+                            .join('&');
+                        const cKey = `${step.attrId}||${parentKey}`;
+
+                        let list: TopValueOption[] = [];
+                        if (topValuesListCache.has(cKey)) {
+                            list = topValuesListCache.get(cKey)!;
+                        } else if (specApiCalls < MAX_SPEC_API_CALLS) {
+                            specApiCalls++;
+                            list = await fetchTopValuesList(step.attrId, known, parentKey);
+                        }
+
+                        const matched = list.length > 0 ? step.matcher(list) : [];
+                        if (matched.length > 0) {
+                            refinedAttrsUsed.add(step.attrId);
+                            for (const m of matched) {
+                                if (nextBranches.length >= MAX_BRANCHES_PER_YEAR) break;
+                                nextBranches.push({
+                                    attrs: [...br.attrs, { id: step.attrId, value_id: m.id }],
+                                    labels: [...br.labels, m.name],
+                                    refined: true,
+                                });
+                            }
+                        } else if (nextBranches.length < MAX_BRANCHES_PER_YEAR) {
+                            // Si no hubo match (o MeLi devolvió vacío), conservar rama actual sin perder el vehículo
+                            nextBranches.push(br);
+                        }
+                        if (nextBranches.length >= MAX_BRANCHES_PER_YEAR) break;
+                    }
+                    if (nextBranches.length > 0) {
+                        branches = nextBranches;
+                    }
+                }
+
+                for (const br of branches) {
+                    const sig = br.attrs
+                        .map((a: any) => `${a.id}=${a.value_id ?? a.value_name ?? ''}`)
+                        .sort()
+                        .join('|');
+                    if (seen.has(sig)) continue;
+                    seen.add(sig);
+
+                    families.push({
+                        domain_id: DOMAIN,
+                        attributes: br.attrs,
+                        ...(app.note ? { note: app.note } : {}),
+                    });
+                    if (br.refined) refinedFamilies++;
+                    if (sampleFamilies.length < 10) {
+                        sampleFamilies.push(br.labels.join(' · '));
+                    }
+                    if (families.length >= MAX_FAMILIES) break;
+                }
                 if (families.length >= MAX_FAMILIES) break;
             }
             if (families.length >= MAX_FAMILIES) break;
@@ -2291,6 +2432,9 @@ export class MeliAdapter implements MarketplaceAdapter {
                       discarded: discarded.length,
                       discarded_years: discardedYears,
                       resolved_families: families.length,
+                      refined_families: refinedFamilies,
+                      refined_attributes_used: Array.from(refinedAttrsUsed),
+                      sample_families: sampleFamilies,
                       unresolved_models: Array.from(new Set(unresolvedModels)).slice(0, 25),
                       cache_hits: cacheHits,
                       api_calls: apiCalls,

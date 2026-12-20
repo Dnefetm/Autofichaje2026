@@ -25,6 +25,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { MeliAdapter } from '@gestor/adapters/meli';
+import { sanitizeDaiAplicaciones } from '@gestor/adapters/meli-compat-sanitizer';
 import { resolvePublicationAI } from '@gestor/sync/meli-ai-helper';
 import { filterOptionalAttrs, fillOptionalFromData } from '@gestor/sync/attribute-fill';
 import { registrarAuditoria } from '@/lib/auditoria';
@@ -1990,6 +1991,32 @@ export async function POST(req: NextRequest) {
                 duracion_ms: Date.now() - startTime,
                 trace,
             }, { status: 422 });
+        }
+
+        // Preview determinista (0 llamadas HTTP extra) de especificidad vehicular antes de publicar
+        if (hasCompatInArt) {
+            try {
+                const { valid: previewValid, discarded: previewDiscarded } = sanitizeDaiAplicaciones(
+                    resolved.atributos_especificos.compatibilidades,
+                );
+                trace.paso_12_5_compatibilidades_preview = {
+                    total_raw: resolved.atributos_especificos.compatibilidades.length,
+                    descartadas: previewDiscarded.length,
+                    aplicaciones: previewValid.map((v) => ({
+                        marca: v.rawBrand,
+                        modelo: v.rawModel,
+                        anios: v.years.length > 1 ? `${v.years[0]}-${v.years[v.years.length - 1]}` : String(v.years[0]),
+                        motor: [v.engineDisplacement, v.cylinders, v.fuelHint].filter(Boolean).join(' ') || null,
+                        carroceria: v.bodyTypeCandidates[0] || null,
+                        puertas: v.doorsNumber,
+                        transmision: v.transmissionHint,
+                        traccion: v.driveTypeHint,
+                        nota: v.note,
+                    })),
+                };
+            } catch {
+                // No bloquear dry_run/publish por error en preview informativo
+            }
         }
 
         // -- 11. DRY RUN — retornar sin publicar ------------------------------
