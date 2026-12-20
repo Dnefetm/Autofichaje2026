@@ -1542,28 +1542,46 @@ export async function POST(req: NextRequest) {
         trace.paso_7_atributos_faltantes = unresolvedAttrs.map((a: any) => ({ id: a.id, name: a.name }));
 
         // -- 8. GPT-4o-mini: 3 candidatos "Título ML 60" + resolver atributos + descripción --
-        const aiResult = await resolvePublicationAI({
-            nombre:                 resolved.nombre || '',
-            marca:                  resolved.marca  || '',
-            modelo:                 resolved.modelo || '',
-            variante:               resolved.variante || null,
-            categoria:              category_path || category_id || resolved.categoria || null,
-            materiales:             resolved.materiales || null,
-            peso_kg:                resolved.peso_kg ?? null,
-            largo_cm:               resolved.largo_cm ?? null,
-            ancho_cm:               resolved.ancho_cm ?? null,
-            alto_cm:                resolved.alto_cm ?? null,
-            pais_origen:            resolved.pais_origen || null,
-            unidades_pack:          effectivePackQty,
-            bullet_points:          resolved.bullet_points || [],
-            resolved_attributes:    attributes.filter(a => a.value_name).map(a => ({ id: a.id, value_name: a.value_name })),
-            descripcion:            resolved.descripcion,
-            atributos_especificos:  resolved.atributos_especificos,
-            unresolved_attributes:  unresolvedAttrs,
-            max_family_name_chars:  60,
-            legacy:                 isLegacy,
-            rephrase_description:   true, // genera la descripción con IA también en publicaciones nuevas
-        }, { marketplace_id, categoria: category_id, category_path_ids });
+        // Optimización: al publicar real con título+descripción ya aprobados en Preview y 0 atributos faltantes, omitir OpenAI.
+        const canSkipAI =
+            !dry_run &&
+            unresolvedAttrs.length === 0 &&
+            Boolean(family_name_override && String(family_name_override).trim()) &&
+            Boolean(description_override && String(description_override).trim());
+
+        const aiResult = canSkipAI
+            ? {
+                  family_name: truncarTitulo(limpiarTitulo(String(family_name_override).trim()), 60),
+                  title: truncarTitulo(limpiarTitulo(String(family_name_override).trim()), 60),
+                  title_candidates: [] as string[],
+                  description: String(description_override).trim(),
+                  attributes: [] as Array<{ id: string; value_id?: string; value_name?: string }>,
+                  ai_used: false,
+                  tokens_used: 0,
+                  profiles: null,
+              }
+            : await resolvePublicationAI({
+                  nombre:                 resolved.nombre || '',
+                  marca:                  resolved.marca  || '',
+                  modelo:                 resolved.modelo || '',
+                  variante:               resolved.variante || null,
+                  categoria:              category_path || category_id || resolved.categoria || null,
+                  materiales:             resolved.materiales || null,
+                  peso_kg:                resolved.peso_kg ?? null,
+                  largo_cm:               resolved.largo_cm ?? null,
+                  ancho_cm:               resolved.ancho_cm ?? null,
+                  alto_cm:                resolved.alto_cm ?? null,
+                  pais_origen:            resolved.pais_origen || null,
+                  unidades_pack:          effectivePackQty,
+                  bullet_points:          resolved.bullet_points || [],
+                  resolved_attributes:    attributes.filter(a => a.value_name).map(a => ({ id: a.id, value_name: a.value_name })),
+                  descripcion:            resolved.descripcion,
+                  atributos_especificos:  resolved.atributos_especificos,
+                  unresolved_attributes:  unresolvedAttrs,
+                  max_family_name_chars:  60,
+                  legacy:                 isLegacy,
+                  rephrase_description:   true, // genera la descripción con IA también en publicaciones nuevas
+              }, { marketplace_id, categoria: category_id, category_path_ids });
         // Respetar el máximo de 60 caracteres del perfil "Título ML 60"
         if (aiResult.family_name) {
             aiResult.family_name = truncarTitulo(limpiarTitulo(aiResult.family_name), 60);
@@ -1599,12 +1617,12 @@ export async function POST(req: NextRequest) {
         trace.paso_8_ai = {
             ai_used:          aiResult.ai_used,
             family_name:      aiResult.family_name,
-            family_name_origen: aiResult.ai_used ? 'gpt-4o-mini' : 'fallback_nombre_truncado',
+            family_name_origen: canSkipAI ? 'preview_aprobado' : (aiResult.ai_used ? 'gpt-4o-mini' : 'fallback_nombre_truncado'),
             tokens_used:      aiResult.tokens_used,
             profiles:         aiResult.profiles ?? null,
             attrs_resueltos:  validatedAIAttrs,
             attrs_descartados_invalidos: invalidAIAttrs,
-            ...((!aiResult.ai_used) ? { advertencia_family_name: 'AI no disponible — family_name puede contener marca/modelo. Verificar antes de publicar.' } : {}),
+            ...((!aiResult.ai_used && !canSkipAI) ? { advertencia_family_name: 'AI no disponible — family_name puede contener marca/modelo. Verificar antes de publicar.' } : {}),
         };
 
         // Fusionar: mapeados automáticos + AI validados (AI no sobreescribe los ya mapeados)

@@ -1974,6 +1974,7 @@ export class MeliAdapter implements MarketplaceAdapter {
             resolved_families: number;
             refined_families: number;
             refined_attributes_used: string[];
+            disabled_secondary_attrs: string[];
             sample_families: string[];
             unresolved_models: string[];
             cache_hits: number;
@@ -1985,6 +1986,9 @@ export class MeliAdapter implements MarketplaceAdapter {
         const MAX_FAMILIES = 1000;
         const MAX_SPEC_API_CALLS = 60;
         const MAX_BRANCHES_PER_YEAR = 6;
+        const PRIMARY_TIMEOUT_MS = 8000;
+        const SECONDARY_TIMEOUT_MS = 2500;
+        const YEAR_CONCURRENCY = 4;
         const NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
         const { valid, discarded } = sanitizeDaiAplicaciones(aplicaciones);
@@ -2007,6 +2011,15 @@ export class MeliAdapter implements MarketplaceAdapter {
             | 'TRANSMISSION_CONTROL_TYPE'
             | 'DRIVE_TYPE';
         type AnyCompatAttrId = 'BRAND' | 'CAR_AND_VAN_MODEL' | 'YEAR' | SecondaryCompatAttrId;
+        const SECONDARY_ATTR_IDS = new Set<string>([
+            'CAR_AND_VAN_ENGINE',
+            'CAR_AND_VAN_BODY_TYPE',
+            'BODY_DOORS_NUMBER',
+            'TRANSMISSION_CONTROL_TYPE',
+            'DRIVE_TYPE',
+        ]);
+        const disabledSecondaryAttrs = new Set<SecondaryCompatAttrId>();
+        const secondaryEmptyByModelAttr = new Map<string, number>();
 
         // Cache en memoria de la lista completa de top_values por (attrId, parentKey)
         const topValuesListCache = new Map<string, TopValueOption[]>();
@@ -2083,6 +2096,7 @@ export class MeliAdapter implements MarketplaceAdapter {
             attrId: AnyCompatAttrId,
             known: Array<{ id: string; value_id: string }>,
             parentKey: string,
+            timeoutMs: number = PRIMARY_TIMEOUT_MS,
         ): Promise<TopValueOption[]> => {
             const cKey = `${attrId}||${parentKey}`;
             if (topValuesListCache.has(cKey)) return topValuesListCache.get(cKey)!;
@@ -2091,7 +2105,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                 const resp = await axios.post(
                     `https://api.mercadolibre.com/catalog_domains/${DOMAIN}/attributes/${attrId}/top_values`,
                     known.length ? { known_attributes: known } : {},
-                    { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }, timeout: 8000 },
+                    { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }, timeout: timeoutMs },
                 );
                 const list = (Array.isArray(resp.data) ? resp.data : [])
                     .filter((v: any) => v?.id && v?.name)
@@ -2099,6 +2113,10 @@ export class MeliAdapter implements MarketplaceAdapter {
                 topValuesListCache.set(cKey, list);
                 return list;
             } catch {
+                // Circuit breaker: si un atributo secundario falla o hace timeout, no reintentar en años restantes
+                if (SECONDARY_ATTR_IDS.has(attrId)) {
+                    disabledSecondaryAttrs.add(attrId as SecondaryCompatAttrId);
+                }
                 topValuesListCache.set(cKey, []);
                 return [];
             }
@@ -2316,6 +2334,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                 },
             ];
 
+            const validYears: number[] = [];
             for (const y of app.years) {
                 const yKey = String(y);
                 const yHit = yearResolvedCache.get(`${brandId}||${modelId}||${yKey}`);
@@ -2323,60 +2342,76 @@ export class MeliAdapter implements MarketplaceAdapter {
                     discardedYears++;
                     continue;
                 }
+                validYears.push(y);
+            }
 
+            const resolveYearFamilies = async (
+                y: number,
+            ): Promise<Array<{ attrs: any[]; labels: string[]; refined: boolean }>> => {
+                const yKey = String(y);
+                const yHit = yearResolvedCache.get(`${brandId}||${modelId}||${yKey}`);
                 const yearAttr = yHit?.id && yHit.id !== '__PASSTHROUGH__'
                     ? { id: 'YEAR', value_id: yHit.id, value_name: yHit.name || yKey }
                     : { id: 'YEAR', value_name: yKey };
 
                 const baseLabel = `${brandHit.name || app.rawBrand} ${modelHit.name || app.rawModel} ${yHit?.name || yKey}`;
-                let branches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [
-                    {
-                        attrs: [
-                            { id: 'BRAND', value_id: brandId },
-                            { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
-                            yearAttr,
-                        ],
-                        labels: [baseLabel],
-                        refined: false,
-                    },
+                const baseAttrs: any[] = [
+                    { id: 'BRAND', value_id: brandId },
+                    { id: 'CAR_AND_VAN_MODEL', value_id: modelId },
+                    yearAttr,
                 ];
+                // Conserva YEAR en known_attributes para 100% precisión por generación/año
+                const known = baseAttrs
+                    .filter((a: any) => a?.id && a?.value_id && a.value_id !== '__PASSTHROUGH__')
+                    .map((a: any) => ({ id: String(a.id), value_id: String(a.value_id) }));
+                const parentKey = known
+                    .map((k) => `${k.id}=${k.value_id}`)
+                    .sort()
+                    .join('&');
 
-                // Cascada encadenada con known_attributes reales (solo cache en memoria; NO escribir en meli_vehiculo_puente)
-                for (const step of refinementSteps) {
-                    if (!step.shouldRun) continue;
-                    const nextBranches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [];
-                    for (const br of branches) {
-                        const known = br.attrs
-                            .filter((a: any) => a?.id && a?.value_id && a.value_id !== '__PASSTHROUGH__')
-                            .map((a: any) => ({ id: String(a.id), value_id: String(a.value_id) }));
-                        const parentKey = known
-                            .map((k) => `${k.id}=${k.value_id}`)
-                            .sort()
-                            .join('&');
+                const activeSteps = refinementSteps.filter((step) => {
+                    if (!step.shouldRun) return false;
+                    if (disabledSecondaryAttrs.has(step.attrId)) return false;
+                    const emptyKey = `${brandId}||${modelId}||${step.attrId}`;
+                    if ((secondaryEmptyByModelAttr.get(emptyKey) ?? 0) >= 2) return false;
+                    return true;
+                });
+
+                const stepMatches = await Promise.all(
+                    activeSteps.map(async (step) => {
                         const cKey = `${step.attrId}||${parentKey}`;
-
                         let list: TopValueOption[] = [];
                         if (topValuesListCache.has(cKey)) {
                             list = topValuesListCache.get(cKey)!;
-                        } else if (specApiCalls < MAX_SPEC_API_CALLS) {
+                        } else if (specApiCalls < MAX_SPEC_API_CALLS && !disabledSecondaryAttrs.has(step.attrId)) {
                             specApiCalls++;
-                            list = await fetchTopValuesList(step.attrId, known, parentKey);
-                        }
-
-                        const matched = list.length > 0 ? step.matcher(list) : [];
-                        if (matched.length > 0) {
-                            refinedAttrsUsed.add(step.attrId);
-                            for (const m of matched) {
-                                if (nextBranches.length >= MAX_BRANCHES_PER_YEAR) break;
-                                nextBranches.push({
-                                    attrs: [...br.attrs, { id: step.attrId, value_id: m.id }],
-                                    labels: [...br.labels, m.name],
-                                    refined: true,
-                                });
+                            list = await fetchTopValuesList(step.attrId, known, parentKey, SECONDARY_TIMEOUT_MS);
+                            if (list.length === 0 && !disabledSecondaryAttrs.has(step.attrId)) {
+                                const emptyKey = `${brandId}||${modelId}||${step.attrId}`;
+                                secondaryEmptyByModelAttr.set(emptyKey, (secondaryEmptyByModelAttr.get(emptyKey) ?? 0) + 1);
                             }
-                        } else if (nextBranches.length < MAX_BRANCHES_PER_YEAR) {
-                            // Si no hubo match (o MeLi devolvió vacío), conservar rama actual sin perder el vehículo
-                            nextBranches.push(br);
+                        }
+                        const matched = list.length > 0 ? step.matcher(list) : [];
+                        return { attrId: step.attrId, matched };
+                    }),
+                );
+
+                let branches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [
+                    { attrs: baseAttrs, labels: [baseLabel], refined: false },
+                ];
+
+                for (const { attrId, matched } of stepMatches) {
+                    if (matched.length === 0) continue;
+                    refinedAttrsUsed.add(attrId);
+                    const nextBranches: Array<{ attrs: any[]; labels: string[]; refined: boolean }> = [];
+                    for (const br of branches) {
+                        for (const m of matched) {
+                            if (nextBranches.length >= MAX_BRANCHES_PER_YEAR) break;
+                            nextBranches.push({
+                                attrs: [...br.attrs, { id: attrId, value_id: m.id }],
+                                labels: [...br.labels, m.name],
+                                refined: true,
+                            });
                         }
                         if (nextBranches.length >= MAX_BRANCHES_PER_YEAR) break;
                     }
@@ -2384,7 +2419,26 @@ export class MeliAdapter implements MarketplaceAdapter {
                         branches = nextBranches;
                     }
                 }
+                return branches;
+            };
 
+            // Sonda en el primer año primero (si un secundario falla o hace timeout, el circuit breaker corta en <=2.5s)
+            const branchesByYear = new Map<number, Array<{ attrs: any[]; labels: string[]; refined: boolean }>>();
+            if (validYears.length > 0) {
+                branchesByYear.set(validYears[0], await resolveYearFamilies(validYears[0]));
+                const restYears = validYears.slice(1);
+                for (let i = 0; i < restYears.length; i += YEAR_CONCURRENCY) {
+                    const wave = restYears.slice(i, i + YEAR_CONCURRENCY);
+                    const waveResults = await Promise.all(wave.map((yr) => resolveYearFamilies(yr)));
+                    wave.forEach((yr, idx) => {
+                        branchesByYear.set(yr, waveResults[idx]);
+                    });
+                }
+            }
+
+            // Emitir en orden determinista de año
+            for (const y of validYears) {
+                const branches = branchesByYear.get(y) || [];
                 for (const br of branches) {
                     const sig = br.attrs
                         .map((a: any) => `${a.id}=${a.value_id ?? a.value_name ?? ''}`)
@@ -2434,6 +2488,7 @@ export class MeliAdapter implements MarketplaceAdapter {
                       resolved_families: families.length,
                       refined_families: refinedFamilies,
                       refined_attributes_used: Array.from(refinedAttrsUsed),
+                      disabled_secondary_attrs: Array.from(disabledSecondaryAttrs),
                       sample_families: sampleFamilies,
                       unresolved_models: Array.from(new Set(unresolvedModels)).slice(0, 25),
                       cache_hits: cacheHits,

@@ -1310,7 +1310,16 @@ export function PublishPanel({
             const allOverrides = [...previewReqBaseline, ...attrOvList, ...dimOvList, ...identOvList];
             const manualPayload = buildManualProductPayload();
 
+            // Enviar título y descripción aprobados en Preview (si el usuario no los editó) para evitar llamadas redundantes a OpenAI
+            const effectiveTitleToSend =
+                familyNameOverride.trim() ||
+                String(previewResult?.data?.trace?.paso_9_titulo?.family_name_up || previewResult?.data?.trace?.paso_9_titulo?.title_legacy || '').trim();
+            const effectiveDescToSend =
+                descriptionOverride.trim() ||
+                String(previewResult?.data?.trace?.paso_9_descripcion?.preview_text || '').trim();
+
             const results: any[] = [];
+            // Secuencial intencionalmente (anti-429 en MeLi)
             for (const accountId of selectedAccounts) {
                 const nombreCuenta = accounts.find(a => a.id === accountId)?.account_name || accountId;
                 try {
@@ -1330,11 +1339,11 @@ export function PublishPanel({
                             dry_run: false,
                             ...(sourcePublicacion ? { source_marketplace_id: sourcePublicacion.marketplace_id, source_item_id: sourcePublicacion.external_item_id } : {}),
                             ...(allOverrides.length > 0 ? { attribute_overrides: allOverrides } : {}),
-                            ...(familyNameOverride ? { family_name_override: familyNameOverride } : {}),
+                            ...(effectiveTitleToSend ? { family_name_override: effectiveTitleToSend } : {}),
                             ...(priceOverride && Number(priceOverride) > 0 ? { price_override: Number(priceOverride) } : {}),
                             ...(stockOverride !== '' && Number(stockOverride) >= 0 ? { stock_override: Number(stockOverride) } : {}),
                             ...(createPaused ? { create_paused: true } : {}),
-                            ...(descriptionOverride.trim() ? { description_override: descriptionOverride.trim() } : {}),
+                            ...(effectiveDescToSend ? { description_override: effectiveDescToSend } : {}),
                             free_shipping: freeShipping,
                             shipping_mode: shippingMode,
                             cantidad_requerida: packQtyNum,
