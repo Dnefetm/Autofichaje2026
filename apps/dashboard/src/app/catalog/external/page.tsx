@@ -963,7 +963,12 @@ export default function VirtualCatalogPage() {
         if (typeof window !== 'undefined') {
             const saved = sessionStorage.getItem('catalog_external_filters');
             if (saved) {
-                try { return JSON.parse(saved); } catch {}
+                try {
+                    const parsed = JSON.parse(saved);
+                    if (parsed && typeof parsed === 'object') {
+                        return { ...defaultFilters, ...parsed };
+                    }
+                } catch {}
             }
         }
         return defaultFilters;
@@ -1015,8 +1020,12 @@ export default function VirtualCatalogPage() {
     });
     const [totalCount, setTotalCount] = useState(0);
     const PAGE_SIZE = 100;
-    const isFilterInit = useRef(true);
     const isSearchInit = useRef(true);
+
+    const handleFiltersChange = (next: FilterState) => {
+        setPage(0);
+        setFilters(next);
+    };
 
     // Persistir filtros, paginación y búsqueda en sessionStorage
     useEffect(() => {
@@ -1076,15 +1085,6 @@ export default function VirtualCatalogPage() {
         const t = setTimeout(() => { setDebouncedSearch(searchTerm); setPage(0); }, 400);
         return () => clearTimeout(t);
     }, [searchTerm]);
-
-    // Reset page on filter change
-    useEffect(() => {
-        if (isFilterInit.current) {
-            isFilterInit.current = false;
-            return;
-        }
-        setPage(0);
-    }, [filters]);
 
     useEffect(() => { loadListings(); }, [page, debouncedSearch, filters]);
     useEffect(() => { loadFacets(); loadMarketplaces(); }, []);
@@ -1146,21 +1146,37 @@ export default function VirtualCatalogPage() {
             // La RPC busca en TODAS las pubs (incluidos catálogos ocultos) y devuelve
             // resultados con score de relevancia (SKU exacto > prefijo > título).
             if (debouncedSearch.trim().length >= 3) {
+                const rpcFilters = {
+                    mapeoFilter: filters.mapeoFilter,
+                    posiblesEliminadas: filters.posiblesEliminadas,
+                    statusExterno: filters.statusExterno,
+                    tipoPublicacion: filters.tipoPublicacion,
+                    bundleFilter: filters.bundleFilter,
+                    brands: filters.brands,
+                    domainIds: filters.domainIds,
+                    listingTypes: filters.listingTypes,
+                    logisticTypes: filters.logisticTypes,
+                    freeShipping: filters.freeShipping,
+                    condition: filters.condition,
+                    priceMin: filters.priceMin,
+                    priceMax: filters.priceMax,
+                    healthRange: filters.healthRange,
+                    salesRange: filters.salesRange,
+                    stockRange: filters.stockRange,
+                    auditoriaPrecioFilter: filters.auditoriaPrecioFilter,
+                    brechaPrecioFilter: filters.brechaPrecioFilter,
+                };
                 const { data: searchData, error: searchErr } = await supabase.rpc('buscar_publicaciones', {
                     p_term:           debouncedSearch.trim(),
                     p_marketplace_id: filters.marketplace_id || null,
                     p_limit:          PAGE_SIZE,
                     p_offset:         from,
+                    p_filters:        rpcFilters,
                 });
                 if (searchErr) throw searchErr;
                 if (seq !== requestSeq.current) return; // respuesta obsoleta: ignorar
                 setLoadError(null);
-                const rawRows = (searchData as any[]) || [];
-                // Respetar filtro de estado por defecto: no mostrar publicaciones cerradas/eliminadas salvo filtro explícito
-                const hideClosed = !filters.statusExterno.includes('closed') && !filters.posiblesEliminadas;
-                const rows = hideClosed
-                    ? rawRows.filter((r) => r?.status_externo !== 'closed')
-                    : rawRows;
+                const rows = (searchData as any[]) || [];
                 // Enriquecer resultados con datos de auditoría y precio sugerido por motor
                 if (rows.length > 0) {
                     const ids = rows.map(r => r.id);
@@ -1182,9 +1198,7 @@ export default function VirtualCatalogPage() {
                 }
                 setListings(rows);
                 setTotalCount(
-                    hideClosed
-                        ? rows.length
-                        : (rawRows[0]?.total_count ? Number(rawRows[0].total_count) : rows.length),
+                    rows[0]?.total_count != null ? Number(rows[0].total_count) : rows.length,
                 );
                 return;
             }
@@ -1496,16 +1510,27 @@ export default function VirtualCatalogPage() {
                     <input
                         type="text"
                         placeholder="Buscar por título, MLM, SKU, marca…"
-                        className="w-full pl-9 pr-4 py-2.5 bg-[var(--surface)] border border-[var(--border)] rounded-xl focus:ring-2 focus:ring-[var(--accent)] text-sm text-[var(--text)] placeholder:text-[var(--text-faint)] shadow-sm"
+                        className="w-full pl-9 pr-9 py-2.5 bg-[var(--surface)] border border-[var(--border)] rounded-xl focus:ring-2 focus:ring-[var(--accent)] text-sm text-[var(--text)] placeholder:text-[var(--text-faint)] shadow-sm"
                         value={searchTerm}
                         onChange={e => setSearchTerm(e.target.value)}
                     />
+                    {searchTerm.length > 0 && (
+                        <button
+                            type="button"
+                            onClick={() => { setSearchTerm(''); setDebouncedSearch(''); setPage(0); }}
+                            aria-label="Limpiar búsqueda"
+                            title="Limpiar búsqueda"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-[var(--text-faint)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors"
+                        >
+                            <X className="w-4 h-4" />
+                        </button>
+                    )}
                 </div>
 
                 {/* Layout: Sidebar + Tabla */}
                 <div className="flex flex-col lg:flex-row gap-5 items-start">
                     {showFilters && (
-                        <FiltersSidebar filters={filters} onChange={setFilters} facets={facets} marketplaces={marketplaces} />
+                        <FiltersSidebar filters={filters} onChange={handleFiltersChange} facets={facets} marketplaces={marketplaces} />
                     )}
 
                     <div className="flex-1 min-w-0">

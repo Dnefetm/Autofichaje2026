@@ -99,10 +99,10 @@ function CheckItem({ label, checked, count, onChange }: { label: string; checked
     );
 }
 
-function RadioItem({ label, selected, onChange }: { label: string; selected: boolean; onChange: () => void }) {
+function RadioItem({ label, selected, name, onChange }: { label: string; selected: boolean; name?: string; onChange: () => void }) {
     return (
         <label className="flex items-center gap-2 group cursor-pointer">
-            <input type="radio" checked={selected} onChange={onChange} className="w-3.5 h-3.5 text-[var(--accent)] border-[var(--border)] focus:ring-[var(--accent)]" />
+            <input type="radio" name={name} checked={selected} onChange={onChange} className="w-3.5 h-3.5 text-[var(--accent)] border-[var(--border)] focus:ring-[var(--accent)]" />
             <span className={cn("text-xs", selected ? "text-[var(--text)] font-semibold" : "text-[var(--text-muted)] group-hover:text-[var(--text)]")}>{label}</span>
         </label>
     );
@@ -180,6 +180,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                 {marketplaces.length > 1 && (
                     <Accordion title="Vidriera" defaultOpen>
                         <RadioItem
+                            name="filter-marketplace"
                             label="Todas"
                             selected={filters.marketplace_id === null}
                             onChange={() => set({ marketplace_id: null })}
@@ -189,6 +190,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                                 <div className="flex items-center gap-2">
                                     <input
                                         type="radio"
+                                        name="filter-marketplace"
                                         checked={filters.marketplace_id === m.id}
                                         onChange={() => set({ marketplace_id: m.id })}
                                         className="w-3.5 h-3.5 text-[var(--accent)] border-[var(--border)] focus:ring-[var(--accent)]"
@@ -278,6 +280,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     {(['all', 'mapped', 'unmapped'] as const).map(m => (
                         <RadioItem
                             key={m}
+                            name="filter-mapeo"
                             label={m === 'all' ? 'Todos' : m === 'mapped' ? 'Solo mapeados' : 'Sin mapear'}
                             selected={filters.mapeoFilter === m}
                             onChange={() => set({ mapeoFilter: m })}
@@ -295,6 +298,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     ] as const).map(({ val, label }) => (
                         <RadioItem
                             key={val}
+                            name="filter-auditoria"
                             label={label}
                             selected={filters.auditoriaPrecioFilter === val}
                             onChange={() => set({ auditoriaPrecioFilter: val })}
@@ -314,6 +318,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     ] as const).map(({ val, label }) => (
                         <RadioItem
                             key={val}
+                            name="filter-brecha"
                             label={label}
                             selected={filters.brechaPrecioFilter === val}
                             onChange={() => set({ brechaPrecioFilter: val })}
@@ -380,6 +385,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     ].map(({ val, label }) => (
                         <RadioItem
                             key={val}
+                            name="filter-health"
                             label={label}
                             selected={filters.healthRange === val}
                             onChange={() => set({ healthRange: filters.healthRange === val ? null : val as FilterState['healthRange'] })}
@@ -397,6 +403,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     ].map(({ val, label }) => (
                         <RadioItem
                             key={val}
+                            name="filter-sales"
                             label={label}
                             selected={filters.salesRange === val}
                             onChange={() => set({ salesRange: filters.salesRange === val ? null : val as FilterState['salesRange'] })}
@@ -414,6 +421,7 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
                     ].map(({ val, label }) => (
                         <RadioItem
                             key={val}
+                            name="filter-stock"
                             label={label}
                             selected={filters.stockRange === val}
                             onChange={() => set({ stockRange: filters.stockRange === val ? null : val as FilterState['stockRange'] })}
@@ -423,8 +431,8 @@ export function FiltersSidebar({ filters, onChange, facets, marketplaces }: Filt
 
                 {/* Condición */}
                 <Accordion title="Condición">
-                    <RadioItem label="Nuevo" selected={filters.condition === 'new'} onChange={() => set({ condition: filters.condition === 'new' ? null : 'new' })} />
-                    <RadioItem label="Usado" selected={filters.condition === 'used'} onChange={() => set({ condition: filters.condition === 'used' ? null : 'used' })} />
+                    <RadioItem name="filter-condition" label="Nuevo" selected={filters.condition === 'new'} onChange={() => set({ condition: filters.condition === 'new' ? null : 'new' })} />
+                    <RadioItem name="filter-condition" label="Usado" selected={filters.condition === 'used'} onChange={() => set({ condition: filters.condition === 'used' ? null : 'used' })} />
                 </Accordion>
 
                 {/* Precio */}
